@@ -61,6 +61,10 @@ def contract_env(contract_certs):
     certs_dir = contract_certs
     state_dir = pathlib.Path(tempfile.mkdtemp(prefix="dctl-contract-state-"))
     token = secrets.token_hex(32)
+    # WP1 (additive): a second auth key -> a distinct limiter identity for
+    # the exec-start burst test (rows 10/11), so it never poisons the
+    # primary identity's bucket.
+    token2 = secrets.token_hex(32)
     (state_dir / "tokens").mkdir()
     (state_dir / "tokens" / "token").write_text(token + "\n")
     ini_path = state_dir / "dockerctl-contract.ini"
@@ -81,6 +85,7 @@ def contract_env(contract_certs):
         "[auth]\n"
         "boot_fail_closed = true\n"
         f"keys = {token}\n"
+        f"       {token2}\n"
         "\n"
         "[limits]\n"
         "exec_start_per_min = 30\n"
@@ -92,6 +97,11 @@ def contract_env(contract_certs):
         "logs_tail_default = 200\n"
         "logs_tail_max = 1000\n"
         "follow_timeout_s = 60\n"
+        "\n"
+        "[containers]\n"
+        "bob-the-agent = ^bob-the-agent$\n"
+        "onlynet-b = ^onlynet-b$\n"
+        "ghost-svc = ^ghost-svc$\n"
     )
     net_state = state_dir / "fake-net-state.json"
     net_state.write_text(
@@ -103,7 +113,16 @@ def contract_env(contract_certs):
                         "containers": {
                             "172.18.0.5": {"id": "ctr-agent", "name": "bob-the-agent"}
                         },
-                    }
+                    },
+                    # WP1 (additive): a second network NOT under operable,
+                    # with onlynet-b on it — drives the 403 scope_denied
+                    # engine-side membership case of row 15.
+                    "othernet": {
+                        "gateway": "172.18.0.9",
+                        "containers": {
+                            "172.18.0.7": {"id": "ctr-only-b", "name": "onlynet-b"}
+                        },
+                    },
                 }
             }
         )
@@ -112,6 +131,7 @@ def contract_env(contract_certs):
         state_dir=str(state_dir),
         certs_dir=str(certs_dir),
         token=token,
+        token2=token2,
         ini=str(ini_path),
         net_state=str(net_state),
         base_url=BASE_URL,
