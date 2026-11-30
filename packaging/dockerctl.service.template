@@ -31,7 +31,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 
 # Read-write state root (audit log, tokens on rotation); config tree read-only.
-StateDirectory=dockerctl /etc/dockerctl
+StateDirectory=dockerctl
 ReadWritePaths=/var/lib/dockerctl
 ReadOnlyPaths=/etc/dockerctl
 

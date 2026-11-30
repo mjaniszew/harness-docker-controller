@@ -134,6 +134,25 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self.server.audit.log("error", "handler_internal_error", error=repr(exc))
             except Exception:
                 pass
+            # Pre-middleware failures never reach Middleware.serve()'s audit
+            # row; write one here with the same record shape for the audit
+            # trail (outcome=internal_error, handler_internal_error).
+            try:
+                self.server.audit.request(
+                    {
+                        "ts": utc_ts(),
+                        "peer_ip": self.client_address[0],
+                        "source_network": None,
+                        "identity_source": None,
+                        "identity": None,
+                        "endpoint": getattr(self, "path", None),
+                        "method": getattr(self, "command", None),
+                        "outcome": "internal_error",
+                        "error_code": "handler_internal_error",
+                    }
+                )
+            except Exception:
+                pass
         try:
             self._write(resp)
         except OSError:
@@ -235,6 +254,16 @@ class Daemon:
     def _on_signal(self, signum, frame):
         self.stop()
 
+    def _auth_reload_loop(self):
+        """Re-read credentials periodically so rotation/revocation is honored
+        without a restart (review row: reload() only ever ran at boot)."""
+        interval = max(int(getattr(self._cfg.networks, "cache_refresh_s", 15) or 5), 5)
+        while not self._stop_event.wait(interval):
+            try:
+                self._store.reload()
+            except Exception as exc:
+                self._audit.log("error", "auth_reload_failed", error=repr(exc))
+
     def start(self):
         port = int(self._cfg.server.listen_port)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -253,6 +282,9 @@ class Daemon:
             )
             thread.start()
             threads.append(thread)
+        reload_thread = threading.Thread(target=self._auth_reload_loop, daemon=True)
+        reload_thread.start()
+        threads.append(reload_thread)
         self._audit.log(
             "info",
             "daemon_started",
@@ -296,7 +328,8 @@ def main(argv=None):
         return 2
     try:
         daemon = Daemon(cfg)
-    except CredentialError:
+    except CredentialError as exc:
+        _stderr_event("boot_fail_closed_zero_credentials", error=str(exc))
         return 3
     except NetworkInspectFailed as exc:
         _stderr_event("boot_gateway_unresolved", error=str(exc))

@@ -10,9 +10,12 @@ class NetworkInspectFailed(Exception):
 
 
 def _default_runner(argv):
-    proc = subprocess.run(
-        ["docker", *argv], capture_output=True, text=True, timeout=10
-    )
+    try:
+        proc = subprocess.run(
+            ["docker", *argv], capture_output=True, text=True, timeout=10
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise NetworkInspectFailed("docker CLI execution failed: %r" % (exc,)) from exc
     return proc.returncode, proc.stdout
 
 
@@ -94,7 +97,17 @@ class NetworkScope:
                 raise NetworkInspectFailed(
                     "accept_from network %r unresolved; refusing to derive listeners" % net
                 )
-        return self.gateways()
+        listeners = []
+        seen = set()
+        for gw in self.gateways():
+            if gw in ("0.0.0.0", "::"):
+                raise NetworkInspectFailed(
+                    "refuses gateway %r; never listen on the unspecified address" % gw
+                )
+            if gw not in seen:
+                seen.add(gw)
+                listeners.append(gw)
+        return listeners
 
     def _lookup(self, ip):
         for net in self._accept_from:

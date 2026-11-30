@@ -86,6 +86,10 @@ done
 if [[ ! -s "${CA_DIR}/ca.key" ]]; then
   run openssl req -x509 -newkey rsa:4096 -keyout "${CA_DIR}/ca.key" \
     -out "${CA_DIR}/ca.crt" -days 3650 -nodes \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -addext "authorityKeyIdentifier=keyid:always,issuer" \
     -subj "/CN=dockerctl-internal-ca"
   run chmod 0600 "${CA_DIR}/ca.key"
 fi
@@ -102,6 +106,13 @@ run openssl req -newkey rsa:2048 -keyout "${KEY_FILE}" \
 run openssl x509 -req -in /tmp/dockerctl-server.csr \
   -CA "${CA_DIR}/ca.crt" -CAkey "${CA_DIR}/ca.key" -CAcreateserial \
   -out "${CERT_FILE}" -days 825 -extfile "${EXT_FILE}"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  log "strict-verify: ${CA_DIR}/ca.crt -> ${CERT_FILE}"
+  if ! openssl verify -x509_strict -CAfile "${CA_DIR}/ca.crt" "${CERT_FILE}" >/dev/null; then
+    log "ERROR: strict X.509 verification of the issued chain FAILED; refusing to install"
+    exit 1
+  fi
+fi
 run rm -f "${EXT_FILE}" /tmp/dockerctl-server.csr
 run chown root:"${SERVICE_USER}" "${KEY_FILE}"
 run chmod 0640 "${KEY_FILE}"
@@ -111,21 +122,21 @@ run chmod 0640 "${KEY_FILE}"
 # ---------------------------------------------------------------------------
 if [[ ! -s "${TOKEN_FILE}" ]]; then
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "+ writing token to ${TOKEN_FILE} (value masked, chmod 0600): $(mask)"
+    log "+ writing token to ${TOKEN_FILE} (value masked, chmod 0640 root:dockerctl): $(mask)"
   else
     umask 077
     openssl rand -hex 32 > "${TOKEN_FILE}"
   fi
 fi
 run chown root:"${SERVICE_USER}" "${STATE_DIR}/tokens/token"
-run chmod 0600 "${STATE_DIR}/tokens/token"
+run chmod 0640 "${STATE_DIR}/tokens/token"
 
 # ---------------------------------------------------------------------------
 # 6. Render /etc/dockerctl/dockerctl.ini (0640) from the shipped example,
 #    pointing cert/key/token paths at the provisioned locations.
 # ---------------------------------------------------------------------------
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  log "+ rendering ${CONFIG_INI} from config/dockerctl.example.ini (0400, real keys/paths)"
+  log "+ rendering ${CONFIG_INI} from config/dockerctl.example.ini (0640, real keys/paths)"
 else
   install -m 0640 -o root -g "${SERVICE_USER}" \
     "${SERVER_DIR}/config/dockerctl.example.ini" "${CONFIG_INI}" 2>/dev/null || \

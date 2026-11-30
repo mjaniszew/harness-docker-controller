@@ -1,6 +1,7 @@
 ; dockerctl API keys example file.
 ; One 64-hex key per line (generate with: openssl rand -hex 32).
-; Install with 0600 permissions owned by root:dockerctl.
+; Install with 0640 permissions owned by root:dockerctl (owner-writable,
+; group-readable: the daemon runs as the dockerctl user).
 ; NEVER mount this file into containers; reference it via [auth] keys_file =
 ; /etc/dockerctl/auth.keys in /etc/dockerctl/dockerctl.ini.
 ;

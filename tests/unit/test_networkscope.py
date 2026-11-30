@@ -264,6 +264,15 @@ def test_default_runner_maps_subprocess_failures_to_networkinspectfailed(
     with pytest.raises(NetworkInspectFailed):
         _default_runner(["version"])
 
+    # PROVEN RED-test bug (P1-fix round): Part 1 patches subprocess.run on
+    # the shared module object, and monkeypatch only undoes it at teardown —
+    # so Parts 2/3 would run the FAKE, not the real seam (observed: this
+    # test "passed" in 0.06 s although the real sleeping stub returns
+    # rc=127, which raises NOTHING and must fail Part 3 with DID NOT RAISE;
+    # real run needs ~10 s). Undo the Part-1 patch so Parts 2/3 exercise
+    # the REAL subprocess.run (never weakens any assertion).
+    monkeypatch.undo()
+
     # Part 2: docker binary missing from PATH -> FileNotFoundError/OSError
     # -> mapped.
     empty_dir = tmp_path / "emptybin"
@@ -280,7 +289,13 @@ def test_default_runner_maps_subprocess_failures_to_networkinspectfailed(
     stub_dir = tmp_path / "slowbin"
     stub_dir.mkdir()
     stub = stub_dir / "docker"
-    stub.write_text("#!/bin/sh\nsleep 30\n")
+    # PROVEN RED-test bug (P1-fix round): with PATH set to ONLY the stub
+    # dir, `sleep` is not resolvable by the stub shell (observed rc=127,
+    # "sleep: not found", in ~0.1 s — the stub never slept, so Part 3 never
+    # exercised the real 10 s TimeoutExpired path; a previous run failed
+    # with DID NOT RAISE). Use an absolute sleep path; semantics unchanged
+    # (30 s ≫ 10 s; assertion untouched).
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
     stub.chmod(0o700)
     monkeypatch.setenv("PATH", str(stub_dir))
     start = time.monotonic()
@@ -288,3 +303,48 @@ def test_default_runner_maps_subprocess_failures_to_networkinspectfailed(
         _default_runner(["version"])
     elapsed = time.monotonic() - start
     assert elapsed < 15
+
+
+# P1 review rows 11/15: two accept_from networks must BOTH contribute gateways
+# (deduped, order preserved) and their members must resolve; a non-member of
+# both is still None.
+
+
+NET_A = "multi-net-a"
+NET_B = "multi-net-b"
+
+MULTI_A_PAYLOAD = {
+    "Name": NET_A,
+    "IPAM": {"Config": [{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}]},
+    "Containers": {
+        "ctr-a": {"Name": "nameA", "IPv4Address": "172.18.0.5/16"}
+    },
+}
+
+MULTI_B_PAYLOAD = {
+    "Name": NET_B,
+    "IPAM": {"Config": [{"Subnet": "10.99.0.0/16", "Gateway": "10.99.0.1"}]},
+    "Containers": {
+        "ctr-b": {"Name": "nameB", "IPv4Address": "10.99.0.7/16"}
+    },
+}
+
+
+def test_multi_network_membership_edges():
+    from dockerctl.networkscope import NetworkScope
+
+    scope = NetworkScope(
+        make_networks_cfg(accept_from=(NET_A, NET_B), operable=(NET_A, NET_B)),
+        runner=make_runner({NET_A: MULTI_A_PAYLOAD, NET_B: MULTI_B_PAYLOAD}, {}),
+    )
+
+    scope.refresh_accept()
+
+    # Order preserved: accept_from order, not dict/resolution order.
+    assert scope.gateways() == ["172.18.0.1", "10.99.0.1"]
+    # No dupes/stability: a second read returns the identical list.
+    assert scope.gateways() == ["172.18.0.1", "10.99.0.1"]
+
+    assert scope.resolve_peer("172.18.0.5") == (NET_A, "ctr-a", "nameA")
+    assert scope.resolve_peer("10.99.0.7") == (NET_B, "ctr-b", "nameB")
+    assert scope.resolve_peer("203.0.113.99") is None
