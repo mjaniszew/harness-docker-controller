@@ -1,4 +1,6 @@
 import json
+import subprocess
+import time
 import types
 
 import pytest
@@ -199,3 +201,90 @@ def test_inspect_failure_fails_closed():
     assert rec["outcome"] == "network_inspect_failed"
     assert rec["peer_ip"] == "10.77.0.9"
     assert auth.calls == []
+
+
+NET0 = "zero-gw-v4"
+NET6 = "zero-gw-v6"
+
+ZERO_GW_V4_PAYLOAD = {
+    "Name": NET0,
+    "IPAM": {"Config": [{"Subnet": "10.77.0.0/16", "Gateway": "0.0.0.0"}]},
+    "Containers": {},
+}
+
+ZERO_GW_V6_PAYLOAD = {
+    "Name": NET6,
+    "IPAM": {"Config": [{"Subnet": "fc00::/64", "Gateway": "::"}]},
+    "Containers": {},
+}
+
+
+def test_derive_listeners_refuses_all_zero_gateways():
+    # P1 review row 18 / plan row 18 `listener_binds_gateways_only`:
+    # unresolvable (all-zero) gateways must make derive_listeners() refuse
+    # (NetworkInspectFailed); boot refuses-to-start on it. Review blocker:
+    # derive_listeners() has no all-zero-gateway refusal today, so a listener
+    # would derive from "0.0.0.0"/"::". gateways() stays raw-returning on
+    # purpose — derive_listeners() (and boot) is the refuse point.
+    from dockerctl.networkscope import NetworkInspectFailed, NetworkScope
+
+    scope = NetworkScope(
+        make_networks_cfg(accept_from=(NET0, NET6), operable=(NET0, NET6)),
+        runner=make_runner(
+            {NET0: ZERO_GW_V4_PAYLOAD, NET6: ZERO_GW_V6_PAYLOAD}, {}
+        ),
+    )
+
+    scope.refresh_accept()  # inspect succeeds; zero gateways are "resolved"
+
+    # Raw exposure documented: gateways() returns the raw IPAM values.
+    assert scope.gateways() == ["0.0.0.0", "::"]
+
+    with pytest.raises(NetworkInspectFailed):
+        scope.derive_listeners()
+
+
+# P1 review blocking item 2: TimeoutExpired/OSError -> NetworkInspectFailed
+# (fail-closed typed failure, not generic 500). _default_runner today lets
+# both escape unmapped. Each part is RED at HEAD and must map to
+# NetworkInspectFailed once the fix lands.
+
+
+def test_default_runner_maps_subprocess_failures_to_networkinspectfailed(
+    monkeypatch, tmp_path
+):
+    from dockerctl import networkscope
+    from dockerctl.networkscope import NetworkInspectFailed, _default_runner
+
+    # Part 1: docker CLI hangs -> subprocess.TimeoutExpired -> mapped.
+    def fake_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["docker", "version"], timeout=10)
+
+    monkeypatch.setattr(networkscope.subprocess, "run", fake_run)
+    with pytest.raises(NetworkInspectFailed):
+        _default_runner(["version"])
+
+    # Part 2: docker binary missing from PATH -> FileNotFoundError/OSError
+    # -> mapped.
+    empty_dir = tmp_path / "emptybin"
+    empty_dir.mkdir()
+    monkeypatch.setenv("PATH", str(empty_dir))
+    assert not (empty_dir / "docker").exists()
+    with pytest.raises(NetworkInspectFailed):
+        _default_runner(["version"])
+
+    # Part 3: real-process proof that subprocess.run itself enforces the
+    # 10 s timeout and the failure gets mapped: a stub `docker` that sleeps
+    # well past the timeout must surface as NetworkInspectFailed within
+    # budget (timeouts enforced in-process by _default_runner, no wrapper).
+    stub_dir = tmp_path / "slowbin"
+    stub_dir.mkdir()
+    stub = stub_dir / "docker"
+    stub.write_text("#!/bin/sh\nsleep 30\n")
+    stub.chmod(0o700)
+    monkeypatch.setenv("PATH", str(stub_dir))
+    start = time.monotonic()
+    with pytest.raises(NetworkInspectFailed):
+        _default_runner(["version"])
+    elapsed = time.monotonic() - start
+    assert elapsed < 15
