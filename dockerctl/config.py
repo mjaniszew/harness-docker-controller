@@ -1,0 +1,264 @@
+"""Strict INI config loader for dockerctl (Python stdlib only)."""
+
+import logging
+import re
+from configparser import ConfigParser, Error as ConfigParseError
+from types import SimpleNamespace
+
+log = logging.getLogger("dockerctl")
+
+DEFAULT_STATE_DIR = "/var/lib/dockerctl"
+
+SECTIONS = {
+    "server": {
+        "listen_port",
+        "allow_loopback",
+        "state_dir",
+        "cert_file",
+        "key_file",
+    },
+    "networks": {
+        "accept_from",
+        "operable",
+        "cache_refresh_s",
+        "refresh_on_miss",
+    },
+    "auth": {
+        "keys",
+        "keys_file",
+        "boot_fail_closed",
+    },
+    "limits": {
+        "exec_start_per_min",
+        "concurrent_execs",
+        "compose_ops_per_min",
+        "control_ops_per_min",
+        "ring_buffer_bytes",
+        "total_buffered_bytes",
+        "logs_tail_default",
+        "logs_tail_max",
+        "follow_timeout_s",
+    },
+    "containers": None,  # free-form: name -> anchored regex
+    "compose": {"pinned_project_dir", "compose_files"},
+    "images": {"allow"},
+}
+
+REQUIRED_SECTIONS = ("server", "networks", "auth", "limits")
+
+_LIMIT_DEFAULTS = {
+    "exec_start_per_min": 30,
+    "concurrent_execs": 4,
+    "compose_ops_per_min": 2,
+    "control_ops_per_min": 60,
+    "ring_buffer_bytes": 5242880,
+    "total_buffered_bytes": 33554432,
+    "logs_tail_default": 200,
+    "logs_tail_max": 1000,
+    "follow_timeout_s": 60,
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _as_bool(section, key, raw):
+    lowered = str(raw).strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise ConfigError("[%s] %s: invalid boolean %r (expected true/false)" % (section, key, raw))
+
+
+def _as_int(section, key, raw):
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ConfigError("[%s] %s: invalid integer %r" % (section, key, raw))
+
+
+def _split_newlines(raw):
+    return [s.strip() for s in str(raw).splitlines() if s.strip()]
+
+
+def _split_multi(raw):
+    return [s.strip() for s in re.split(r"[\n,]+", str(raw or "")) if s.strip()]
+
+
+def _required(section, key, raw):
+    if raw is None:
+        raise ConfigError("[%s] missing required key: %s" % (section, key))
+    return raw
+
+
+def _require_nonempty(section, key, values):
+    if not values:
+        raise ConfigError("[%s] %s: required non-empty" % (section, key))
+    return values
+
+
+def _load_ini(path):
+    parser = ConfigParser(interpolation=None)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            parser.read_file(fh, source=str(path))
+    except OSError as exc:
+        raise ConfigError("cannot read config %s: %s" % (path, exc))
+    except ConfigParseError as exc:
+        raise ConfigError("invalid INI %s: %s" % (path, exc))
+    return parser
+
+
+def _check_keys(section_name, parser):
+    allowed = SECTIONS.get(section_name)
+    if allowed is None:
+        return
+    section = parser[section_name]
+    for key in section.keys():
+        if key.lower() not in allowed:
+            raise ConfigError("[%s] unknown key: %s" % (section_name, key))
+
+
+def _check_sections(parser):
+    for name in parser.sections():
+        if name not in SECTIONS:
+            raise ConfigError("unknown section [%s]" % name)
+    for name in REQUIRED_SECTIONS:
+        if not parser.has_section(name):
+            raise ConfigError("missing required section [%s]" % name)
+
+
+def _build_server(parser):
+    raw = {}
+    if parser.has_section("server"):
+        _check_keys("server", parser)
+        raw = dict(parser["server"])
+    state_dir = str(raw.get("state_dir", DEFAULT_STATE_DIR)).strip()
+    if not state_dir:
+        state_dir = DEFAULT_STATE_DIR
+    cert_file = str(raw.get("cert_file", "")).strip() or state_dir.rstrip("/") + "/server.crt"
+    key_file = str(raw.get("key_file", "")).strip() or state_dir.rstrip("/") + "/server.key"
+    return SimpleNamespace(
+        listen_port=_as_int("server", "listen_port", raw.get("listen_port", 8443)),
+        allow_loopback=_as_bool("server", "allow_loopback", raw.get("allow_loopback", "false")),
+        state_dir=state_dir,
+        cert_file=cert_file,
+        key_file=key_file,
+    )
+
+
+def _build_networks(parser):
+    raw = dict(parser["networks"])
+    _check_keys("networks", parser)
+    accept_from = _split_multi(_required("networks", "accept_from", raw.get("accept_from")))
+    _require_nonempty("networks", "accept_from", accept_from)
+    operable = _split_multi(_required("networks", "operable", raw.get("operable")))
+    _require_nonempty("networks", "operable", operable)
+    if not set(operable) <= set(accept_from):
+        log.warning(
+            "[networks] operable networks outside accept_from: %s",
+            sorted(set(operable) - set(accept_from)),
+        )
+    cache_refresh_s = 15
+    if "cache_refresh_s" in raw:
+        cache_refresh_s = _as_int(
+            "networks", "cache_refresh_s", _required("networks", "cache_refresh_s", raw["cache_refresh_s"])
+        )
+    refresh_on_miss = True
+    if "refresh_on_miss" in raw:
+        refresh_on_miss = _as_bool(
+            "networks", "refresh_on_miss", _required("networks", "refresh_on_miss", raw["refresh_on_miss"])
+        )
+    return SimpleNamespace(
+        accept_from=accept_from,
+        operable=operable,
+        cache_refresh_s=cache_refresh_s,
+        refresh_on_miss=refresh_on_miss,
+    )
+
+
+def _build_auth(parser, state_dir):
+    raw = dict(parser["auth"])
+    _check_keys("auth", parser)
+    keys = _split_newlines(raw.get("keys", ""))
+    keys_file = str(raw.get("keys_file", "")).strip() or None
+    boot_fail_closed = True
+    if "boot_fail_closed" in raw:
+        boot_fail_closed = _as_bool(
+            "auth", "boot_fail_closed", _required("auth", "boot_fail_closed", raw["boot_fail_closed"])
+        )
+    return SimpleNamespace(
+        keys=keys,
+        keys_file=keys_file,
+        boot_fail_closed=boot_fail_closed,
+        token_dir=state_dir.rstrip("/") + "/tokens",
+    )
+
+
+def _build_limits(parser):
+    raw = dict(parser["limits"])
+    _check_keys("limits", parser)
+    values = {}
+    for key, default in _LIMIT_DEFAULTS.items():
+        if key in raw:
+            values[key] = _as_int("limits", key, _required("limits", key, raw[key]))
+        else:
+            values[key] = default
+    return SimpleNamespace(**values)
+
+
+def _build_containers(parser):
+    if not parser.has_section("containers"):
+        return {}
+    mapping = {}
+    for name, pattern in parser["containers"].items():
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ConfigError("[containers] %s: invalid regex %r: %s" % (name, pattern, exc))
+        if not (pattern.startswith("^") and pattern.endswith("$")):
+            raise ConfigError(
+                "[containers] %s: regex must be anchored with ^...$ (missing anchors)" % (name,)
+            )
+        mapping[name] = pattern
+    return mapping
+
+
+def _build_compose(parser):
+    if not parser.has_section("compose"):
+        return SimpleNamespace(pinned_project_dir="", compose_files=[])
+    raw = dict(parser["compose"])
+    _check_keys("compose", parser)
+    return SimpleNamespace(
+        pinned_project_dir=str(raw.get("pinned_project_dir", "")).strip(),
+        compose_files=_split_multi(raw.get("compose_files", "")),
+    )
+
+
+def _build_images(parser):
+    if not parser.has_section("images"):
+        return SimpleNamespace(allow=[])
+    raw = dict(parser["images"])
+    _check_keys("images", parser)
+    return SimpleNamespace(allow=_split_multi(raw.get("allow", "")))
+
+
+def load_config(path):
+    """Load and strictly validate a dockerctl INI file."""
+    parser = _load_ini(path)
+    _check_sections(parser)
+    server = _build_server(parser)
+    networks = _build_networks(parser)
+    auth = _build_auth(parser, server.state_dir)
+    limits = _build_limits(parser)
+    return SimpleNamespace(
+        server=server,
+        networks=networks,
+        auth=auth,
+        limits=limits,
+        containers=_build_containers(parser),
+        compose=_build_compose(parser),
+        images=_build_images(parser),
+    )

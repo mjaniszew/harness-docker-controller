@@ -1,0 +1,39 @@
+[Unit]
+Description=dockerctl - harness docker controller
+Documentation=file:/opt/dockerctl/README
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dockerctl
+Group=dockerctl
+ExecStart=/usr/bin/python3 -m dockerctl.dockerctl --config /etc/dockerctl/dockerctl.ini
+WorkingDirectory=/opt/dockerctl
+Restart=always
+RestartSec=2
+
+# Foreground process, logs structured NDJSON to stdout (journald + console).
+StandardOutput=journal+console
+StandardError=journal+console
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Read-write state root (audit log, tokens on rotation); config tree read-only.
+StateDirectory=dockerctl /etc/dockerctl
+ReadWritePaths=/var/lib/dockerctl
+ReadOnlyPaths=/etc/dockerctl
+
+[Install]
+WantedBy=multi-user.target

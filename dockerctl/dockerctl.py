@@ -1,0 +1,311 @@
+"""dockerctl daemon: HTTPS listeners per gateway + middleware pipeline.
+
+Stdlib only. Entry point: python -m dockerctl.dockerctl --config <ini>
+"""
+
+import argparse
+import json
+import logging
+import os
+import signal
+import ssl
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import parse as urlparse
+
+from . import __version__
+from .audit import AuditWriter, utc_ts
+from .auth import CredentialError, CredentialStore
+from .config import ConfigError, load_config
+from .middleware import Middleware, RequestContext, Response
+from .networkscope import NetworkInspectFailed, NetworkScope
+
+_CONTRACT_ENV = "DOCKERCTL_FAKE_NET"
+_CONTRACT_STATE_ENV = "DOCKERCTL_FAKE_NET_STATE"
+
+
+def _stderr_event(event, **fields):
+    line = {
+        "ts": utc_ts(),
+        "level": "error",
+        "event": event,
+        "fields": fields,
+    }
+    sys.stderr.write(json.dumps(line, separators=(",", ":"), default=str) + "\n")
+    sys.stderr.flush()
+
+
+class _AuditLogHandler(logging.Handler):
+    """Routes stdlib logging (config/auth warnings) into NDJSON stdout."""
+
+    def __init__(self, audit):
+        super().__init__()
+        self._audit = audit
+
+    def emit(self, record):
+        try:
+            self._audit.log(record.levelname.lower(), record.getMessage(), logger=record.name)
+        except Exception:
+            pass
+
+
+class FakeNetRunner:
+    """Contract-mode runner: serves docker-like inspect payloads from a state file."""
+
+    def __init__(self, state_path):
+        self._state_path = state_path
+
+    def __call__(self, argv):
+        state = {}
+        if self._state_path:
+            try:
+                with open(self._state_path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError) as exc:
+                return (1, "fake: cannot load state: %s" % exc)
+        networks = state.get("networks") or {}
+        if argv[:2] == ["network", "inspect"]:
+            name = argv[-1]
+            net = networks.get(name)
+            if not isinstance(net, dict):
+                return (1, "fake: no such network: %s" % name)
+            containers = {}
+            for ip, entry in (net.get("containers") or {}).items():
+                cid = (entry or {}).get("id") or ip
+                containers[cid] = {
+                    "Name": (entry or {}).get("name"),
+                    "IPv4Address": ip + "/16",
+                }
+            payload = {
+                "Name": name,
+                "IPAM": {"Config": [{"Gateway": net.get("gateway")}]},
+                "Containers": containers,
+            }
+            return (0, json.dumps([payload]))
+        if argv[:1] == ["inspect"]:
+            target = argv[-1]
+            nets = {}
+            for name, net in networks.items():
+                for entry in (net.get("containers") or {}).values():
+                    if (entry or {}).get("name") == target:
+                        nets[name] = {}
+            if not nets:
+                return (1, "fake: no such object: %s" % target)
+            return (0, json.dumps([{"NetworkSettings": {"Networks": nets}}]))
+        return (1, "fake: unsupported argv: %r" % (argv,))
+
+
+def _parse_bearer(raw):
+    if not raw:
+        return None
+    parts = str(raw).split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+class _RequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "dockerctl"
+    sys_version = ""
+    timeout = 30
+
+    def log_message(self, fmt, *args):  # stdout NDJSON logs come from middleware/audit
+        return
+
+    def do_GET(self):
+        self._dispatch()
+
+    def do_POST(self):
+        self._dispatch()
+
+    def _dispatch(self):
+        try:
+            ctx = self._build_ctx()
+            resp = self.server.middleware.serve(ctx)
+        except Exception as exc:
+            resp = Response(
+                500,
+                {"error": {"code": "internal_error", "message": "internal server error", "fields": {}}},
+            )
+            try:
+                self.server.audit.log("error", "handler_internal_error", error=repr(exc))
+            except Exception:
+                pass
+        try:
+            self._write(resp)
+        except OSError:
+            pass
+
+    def _build_ctx(self):
+        ctx = RequestContext()
+        headers = {}
+        for key, value in self.headers.items():
+            headers[key.lower()] = value
+        split = urlparse.urlsplit(self.path)
+        ctx.method = self.command
+        ctx.path = split.path or "/"
+        ctx.headers = headers
+        ctx.query = {k: v[0] for k, v in urlparse.parse_qs(split.query).items()}
+        peer = self.client_address[0]
+        if self.server.contract_mode:
+            # contract mode only: allow deterministic peer simulation
+            peer = headers.get("x-override-source-ip") or peer
+        ctx.peer_ip = peer
+        ctx.bearer = _parse_bearer(headers.get("authorization"))
+        body = None
+        try:
+            length = int(headers.get("content-length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length > 0:
+            body = self.rfile.read(length)
+        ctx.body = body
+        return ctx
+
+    def _write(self, resp):
+        payload = b""
+        if resp.json is not None:
+            payload = json.dumps(resp.json).encode("utf-8")
+        self.send_response(resp.status)
+        for key, value in (resp.headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD" and payload:
+            self.wfile.write(payload)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+class Daemon:
+    def __init__(self, cfg):
+        self._cfg = cfg
+        self._contract = os.environ.get(_CONTRACT_ENV) == "1"
+        self._stop_event = threading.Event()
+        self._servers = []
+        self._audit = AuditWriter(
+            os.path.join(cfg.server.state_dir, "audit", "audit.jsonl")
+        )
+        root_logger = logging.getLogger("dockerctl")
+        root_logger.addHandler(_AuditLogHandler(self._audit))
+        root_logger.setLevel(logging.DEBUG)
+        if self._contract:
+            self._audit.log(
+                "info",
+                "contract_mode",
+                fake_net_state=os.environ.get(_CONTRACT_STATE_ENV),
+            )
+        try:
+            self._store = CredentialStore(
+                cfg.auth.keys,
+                cfg.auth.keys_file,
+                cfg.auth.token_dir,
+                cfg.auth.boot_fail_closed,
+            )
+        except CredentialError:
+            self._audit.log("error", "boot_fail_closed_zero_credentials")
+            raise
+        self._audit.log("info", "credentials_loaded", count=self._store.count())
+        runner = FakeNetRunner(os.environ.get(_CONTRACT_STATE_ENV)) if self._contract else None
+        self._scope = NetworkScope(cfg.networks, runner=runner)
+        if self._contract:
+            self._listeners = ["127.0.0.1"]
+        else:
+            try:
+                self._scope.refresh_accept()
+                self._listeners = self._scope.derive_listeners()
+            except NetworkInspectFailed as exc:
+                self._audit.log(
+                    "error",
+                    "boot_gateway_unresolved",
+                    error=str(exc),
+                    note="refusing to start; no 0.0.0.0 fallback",
+                )
+                raise
+        self._middleware = Middleware(cfg, self._scope, self._store, self._audit)
+
+    def _on_signal(self, signum, frame):
+        self.stop()
+
+    def start(self):
+        port = int(self._cfg.server.listen_port)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self._cfg.server.cert_file, self._cfg.server.key_file)
+        threads = []
+        for ip in self._listeners:
+            httpd = _Server((ip, port), _RequestHandler)
+            httpd.daemon_threads = True
+            httpd.middleware = self._middleware
+            httpd.audit = self._audit
+            httpd.contract_mode = self._contract
+            httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
+            self._servers.append(httpd)
+            thread = threading.Thread(
+                target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        self._audit.log(
+            "info",
+            "daemon_started",
+            listeners=self._listeners,
+            port=port,
+            contract_mode=self._contract,
+            version=__version__,
+        )
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, self._on_signal)
+            except ValueError:
+                pass
+        self._stop_event.wait()
+        self._audit.log("info", "daemon_stopping")
+        for httpd in self._servers:
+            try:
+                httpd.shutdown()
+                httpd.server_close()
+            except Exception:
+                pass
+        for thread in threads:
+            thread.join(timeout=2.0)
+        self._audit.log("info", "daemon_stopped")
+        return 0
+
+    def stop(self):
+        self._stop_event.set()
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = argparse.ArgumentParser(prog="dockerctl")
+    parser.add_argument("--config", required=True, help="path to dockerctl INI")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        _stderr_event("config_error", error=str(exc))
+        return 2
+    try:
+        daemon = Daemon(cfg)
+    except CredentialError:
+        return 3
+    except NetworkInspectFailed as exc:
+        _stderr_event("boot_gateway_unresolved", error=str(exc))
+        return 4
+    except Exception as exc:
+        _stderr_event("boot_failed", error=repr(exc))
+        return 5
+    return daemon.start()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

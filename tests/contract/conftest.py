@@ -32,6 +32,10 @@ def contract_certs():
             "openssl", "req", "-x509", "-newkey", "rsa:2048",
             "-keyout", "ca.key", "-out", "ca.crt", "-days", "2", "-nodes",
             "-subj", "/CN=dockerctl-test-ca",
+            # OpenSSL 3.5 strict X.509 verification (enabled by default in
+            # Python 3.13 ssl.create_default_context) rejects CAs without a
+            # keyUsage extension; Debian's v3_ca profile omits it.
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         ),
         sh(
             "openssl", "req", "-newkey", "rsa:2048",
