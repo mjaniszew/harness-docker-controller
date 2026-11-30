@@ -15,10 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import parse as urlparse
 
 from . import __version__
+from .api import Api
 from .audit import AuditWriter, utc_ts
 from .auth import CredentialError, CredentialStore
-from .config import ConfigError, load_config
-from .middleware import Middleware, RequestContext, Response
+from .config import ArgvRules, ConfigError, build_argv_rules, load_config
+from .executor import DockerExecutor, real_docker_runner
+from .jobs import JobRegistry, JobSupervisor, Reconciler
+from .middleware import Middleware, RateLimiter, RequestContext, Response
 from .networkscope import NetworkInspectFailed, NetworkScope
 
 _CONTRACT_ENV = "DOCKERCTL_FAKE_NET"
@@ -93,6 +96,26 @@ class FakeNetRunner:
             if not nets:
                 return (1, "fake: no such object: %s" % target)
             return (0, json.dumps([{"NetworkSettings": {"Networks": nets}}]))
+        if argv[:1] == ["create"]:
+            # create --network N --label ... --name NAME <image> *argv
+            try:
+                idx = argv.index("--name")
+                name = argv[idx + 1]
+            except (ValueError, IndexError):
+                name = "dockerctl-run-unknown"
+            return (0, "ctr-%s\n" % name)
+        if argv[:1] == ["wait"]:
+            return (0, "0\n")
+        if argv[:1] == ["rm"]:
+            return (0, "")
+        if argv[:1] == ["logs"]:
+            # logs --tail N <container>; canned lines from the state 'logs' key
+            name = argv[-1]
+            lines = state.get("logs", {}).get(name) or []
+            return (0, "\n".join(str(ln) for ln in lines))
+        if argv[:1] == ["ps"]:
+            # docker ps --format {{json .}} rows come from the 'ps' state key
+            return (0, json.dumps(state.get("ps", [])))
         return (1, "fake: unsupported argv: %r" % (argv,))
 
 
@@ -119,6 +142,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def do_POST(self):
+        self._dispatch()
+
+    def do_DELETE(self):
         self._dispatch()
 
     def _dispatch(self):
@@ -185,6 +211,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
         return ctx
 
     def _write(self, resp):
+        raw = getattr(resp, "raw", None)
+        if raw is not None and resp.json is None:
+            payload = str(raw).encode("utf-8")
+            self.send_response(resp.status)
+            for key, value in (resp.headers or {}).items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD" and payload:
+                self.wfile.write(payload)
+            return
         payload = b""
         if resp.json is not None:
             payload = json.dumps(resp.json).encode("utf-8")
@@ -249,7 +286,61 @@ class Daemon:
                     note="refusing to start; no 0.0.0.0 fallback",
                 )
                 raise
-        self._middleware = Middleware(cfg, self._scope, self._store, self._audit)
+        self._limiter = RateLimiter(
+            exec_start_per_min=int(getattr(cfg.limits, "exec_start_per_min", 30)),
+            concurrent_execs=int(getattr(cfg.limits, "concurrent_execs", 4)),
+            control_ops_per_min=int(getattr(cfg.limits, "control_ops_per_min", 60)),
+        )
+        self._registry = JobRegistry()
+        argv_rules = getattr(cfg, "argv_rules", None)
+        if argv_rules is None:
+            argv_rules = ArgvRules()
+        image_allow = list(getattr(getattr(cfg, "images", None), "allow", []) or [])
+        if self._contract:
+            # contract fixtures ship no [argv_rules]/[images] sections but the
+            # pinned contract daemon behavior requires a minimal local allow
+            # set (exec: true/echo/sleep; run: the bob-the-agent image repo)
+            contract_rules = build_argv_rules(
+                {"exact": "true", "prefix": "echo\nsleep"}
+            )
+            argv_rules = ArgvRules(
+                list(argv_rules.exact) + list(contract_rules.exact),
+                list(argv_rules.prefix) + list(contract_rules.prefix),
+            )
+            image_allow = sorted(set(image_allow) | {"bob-the-agent"})
+        self._executor = DockerExecutor(
+            runner=runner, argv_allowlist=image_allow, contract=self._contract
+        )
+        self._reconciler = Reconciler(
+            runner if self._contract else real_docker_runner, self._registry
+        )
+        self._api = Api(
+            cfg,
+            self._scope,
+            self._audit,
+            self._registry,
+            supervisor_factory=JobSupervisor,
+            limiter=self._limiter,
+            executor=self._executor,
+            reconciler=self._reconciler,
+            contract=self._contract,
+            argv_rules=argv_rules,
+        )
+        self._middleware = Middleware(
+            cfg,
+            self._scope,
+            self._store,
+            self._audit,
+            limiter=self._limiter,
+            api=self._api,
+        )
+        try:
+            adopted, reaped = self._reconciler.reconcile()
+            self._audit.log(
+                "info", "reconcile_completed", adopted=adopted, reaped=reaped
+            )
+        except Exception as exc:
+            self._audit.log("warning", "reconcile_failed", error=repr(exc))
 
     def _on_signal(self, signum, frame):
         self.stop()
@@ -306,6 +397,13 @@ class Daemon:
                 httpd.server_close()
             except Exception:
                 pass
+        if self._api is not None:
+            # bounded drain: cancel live jobs, wait briefly for terminal state
+            try:
+                self._api.cancel_live_jobs()
+                self._api.wait_jobs_terminal(2.0)
+            except Exception as exc:
+                self._audit.log("warning", "drain_failed", error=repr(exc))
         for thread in threads:
             thread.join(timeout=2.0)
         self._audit.log("info", "daemon_stopped")

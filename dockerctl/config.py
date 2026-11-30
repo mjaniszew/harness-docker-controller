@@ -42,6 +42,7 @@ SECTIONS = {
     "containers": None,  # free-form: name -> anchored regex
     "compose": {"pinned_project_dir", "compose_files"},
     "images": {"allow"},
+    "argv_rules": {"exact", "prefix"},
 }
 
 REQUIRED_SECTIONS = ("server", "networks", "auth", "limits")
@@ -61,6 +62,87 @@ _LIMIT_DEFAULTS = {
 
 class ConfigError(Exception):
     pass
+
+
+# ===== argv rules (plan rows 1-5) =====
+
+ARGV_METACHARS = (";", "&", "|", "`", "$", "(", ")", "<", ">", "\n")
+
+# Built-in default-exec deny set; ALWAYS enforced over any configured rule.
+ARGV_DENY_BINARIES = frozenset(
+    {"sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "su", "sudo"}
+)
+
+
+class ArgvRuleError(Exception):
+    pass
+
+
+class ArgvRules:
+    """Immutable argv rule set: exact token-lists + argv[0] prefix tokens."""
+
+    def __init__(self, exact=None, prefix=None):
+        self.exact = [list(rule) for rule in (exact or [])]
+        self.prefix = list(prefix or [])
+
+    def __repr__(self):
+        return "ArgvRules(exact=%r, prefix=%r)" % (self.exact, self.prefix)
+
+
+def build_argv_rules(parser_section_dict):
+    """Build an ArgvRules from ini-style strings (multi values = newlines)."""
+    raw = dict(parser_section_dict or {})
+    exact = []
+    for line in _split_newlines(raw.get("exact", "")):
+        exact.append(line.split())
+    prefix = _split_newlines(raw.get("prefix", ""))
+    return ArgvRules(exact, prefix)
+
+
+def validate_argv(argv, rules, *, endpoint=None):
+    """None on OK; raises ArgvRuleError on any violation.
+
+    Order pinned by tests/unit/test_argv_rules.py:
+      1. argv must be a non-empty JSON-array-like of str elements
+      2. metacharacters ;&|`$()<><newline> are rejected in ANY element
+      3. argv[0] in the built-in shell/su deny set ALWAYS wins over rules
+      4. rules, when configured, must match: exact whole-argv equality or
+         full-token argv[0] prefix equality (no substring/prefix collision)
+      5. no rules configured -> the argv is accepted
+    """
+    del endpoint  # reserved for per-endpoint rule sets
+    if not isinstance(argv, (list, tuple)):
+        raise ArgvRuleError("argv must be a JSON array of strings")
+    if len(argv) == 0:
+        raise ArgvRuleError("argv must be non-empty")
+    for element in argv:
+        if not isinstance(element, str):
+            raise ArgvRuleError(
+                "argv elements must be strings (bad element %r)" % (element,)
+            )
+        for char in ARGV_METACHARS:
+            if char in element:
+                raise ArgvRuleError(
+                    "argv element %r contains forbidden metacharacter %r"
+                    % (element, char)
+                )
+    if argv[0] in ARGV_DENY_BINARIES:
+        raise ArgvRuleError(
+            "argv[0] %r is in the built-in deny set (shell/su binaries)" % (argv[0],)
+        )
+    exact = list(getattr(rules, "exact", None) or []) if rules is not None else []
+    prefix = list(getattr(rules, "prefix", None) or []) if rules is not None else []
+    if not exact and not prefix:
+        return None
+    for rule in exact:
+        if list(argv) == list(rule):
+            return None
+    for token in prefix:
+        if argv[0] == token:
+            return None
+    raise ArgvRuleError(
+        "argv %r matches no exact/prefix rule" % (list(argv),)
+    )
 
 
 def _as_bool(section, key, raw):
@@ -245,6 +327,14 @@ def _build_images(parser):
     return SimpleNamespace(allow=_split_multi(raw.get("allow", "")))
 
 
+def _build_argv_rules(parser):
+    if not parser.has_section("argv_rules"):
+        return ArgvRules()
+    raw = dict(parser["argv_rules"])
+    _check_keys("argv_rules", parser)
+    return build_argv_rules(raw)
+
+
 def load_config(path):
     """Load and strictly validate a dockerctl INI file."""
     parser = _load_ini(path)
@@ -261,4 +351,5 @@ def load_config(path):
         containers=_build_containers(parser),
         compose=_build_compose(parser),
         images=_build_images(parser),
+        argv_rules=_build_argv_rules(parser),
     )

@@ -141,3 +141,8 @@ class NetworkScope:
 
     def is_operable(self, networks):
         return bool(set(networks) & self._operable)
+
+    def check_target_operable(self, container_name):
+        """(member, networks) for a target container; fail-closed on inspect."""
+        networks = self.resolve_target_networks(container_name)
+        return (self.is_operable(networks), set(networks))

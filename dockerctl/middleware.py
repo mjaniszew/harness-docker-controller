@@ -1,15 +1,84 @@
-"""Request middleware: source-network gate -> auth -> routing (stdlib only).
+"""Request middleware: source-network gate -> auth -> limiter -> routing.
 
 X-Forwarded-For / X-Real-IP are never read anywhere in this package.
+Stdlib only.
 """
 
 import datetime
 import ipaddress
+import threading
+import time
 
 from . import API_VERSION
 from . import __version__ as _pkg_version
 from .auth import identity_source
 from .networkscope import NetworkInspectFailed
+
+
+class RateLimited(Exception):
+    """Raised when a limit is exhausted; carries a positive retry hint."""
+
+    def __init__(self, message="", retry_after_s=0):
+        super().__init__(message)
+        retry = retry_after_s if isinstance(retry_after_s, (int, float)) else 0
+        self.retry_after_s = float(retry) if float(retry) > 0 else 60.0
+
+
+class RateLimiter:
+    """Fixed-window buckets (exec starts, control ops) + concurrency slots.
+
+    Identity strings are used verbatim as bucket keys (no normalization).
+    """
+
+    WINDOW_S = 60.0
+
+    def __init__(self, exec_start_per_min=30, concurrent_execs=4,
+                 control_ops_per_min=60, clock=time.monotonic):
+        self._exec_per_min = int(exec_start_per_min)
+        self._concurrent_execs = int(concurrent_execs)
+        self._control_per_min = int(control_ops_per_min)
+        self._clock = clock if clock is not None else time.monotonic
+        self._lock = threading.Lock()
+        self._starts = {}      # identity -> [window_start, count]
+        self._control = {}     # identity -> [window_start, count]
+        self._concurrency = {} # identity -> held slot count
+
+    def _hit_bucket(self, table, identity, cap):
+        now = self._clock()
+        with self._lock:
+            entry = table.get(identity)
+            if entry is None or now - entry[0] >= self.WINDOW_S:
+                table[identity] = [now, 1]
+                return
+            elapsed = now - entry[0]
+            if entry[1] >= cap:
+                raise RateLimited("rate limit exceeded", self.WINDOW_S - elapsed)
+            entry[1] += 1
+
+    def acquire_start(self, identity):
+        self._hit_bucket(self._starts, identity, self._exec_per_min)
+
+    def acquire_control(self, identity):
+        self._hit_bucket(self._control, identity, self._control_per_min)
+
+    def acquire_concurrency(self, identity):
+        with self._lock:
+            held = self._concurrency.get(identity, 0)
+            if held >= self._concurrent_execs:
+                raise RateLimited("concurrency limit exceeded", self.WINDOW_S)
+            self._concurrency[identity] = held + 1
+
+    def release_concurrency(self, identity):
+        with self._lock:
+            held = self._concurrency.get(identity, 0)
+            if held > 1:
+                self._concurrency[identity] = held - 1
+            elif held == 1:
+                self._concurrency.pop(identity, None)
+
+    def held_concurrency(self, identity):
+        with self._lock:
+            return self._concurrency.get(identity, 0)
 
 
 class RequestContext:
@@ -26,14 +95,33 @@ class RequestContext:
 
 
 class Response:
-    def __init__(self, status, json=None, headers=None):
+    def __init__(self, status, json=None, headers=None, raw=None):
         self.status = status
         self.json = json
         self.headers = headers or {}
+        self.raw = raw  # pre-serialized text (JSONL streams); json wins if set
+
+    @property
+    def emitted(self):
+        return {
+            "status": self.status,
+            "code": (self.json or {}).get("error", {}).get("code") if isinstance(self.json, dict) else None,
+        }
 
 
-def _error(status, code, message):
-    return Response(status, {"error": {"code": code, "message": message, "fields": {}}})
+def _error(status, code, message, fields=None):
+    return Response(
+        status, {"error": {"code": code, "message": message, "fields": dict(fields or {})}}
+    )
+
+
+def rate_limited_response(rl):
+    return _error(
+        429,
+        "rate_limited",
+        "rate limit exceeded",
+        fields={"retry_after_s": float(rl.retry_after_s)},
+    )
 
 
 def _utc_ts():
@@ -65,11 +153,14 @@ AUDIT_FIELDS = (
 
 
 class Middleware:
-    def __init__(self, cfg, scope, auth, audit, version=None):
+    def __init__(self, cfg, scope, auth, audit, version=None, limiter=None,
+                 api=None):
         self._cfg = cfg
         self._scope = scope
         self._auth = auth
         self._audit = audit
+        self._limiter = limiter
+        self._api = api
         self._version = version if version is not None else _pkg_version
         self._allow_loopback = bool(getattr(cfg.server, "allow_loopback", False))
 
@@ -172,8 +263,17 @@ class Middleware:
         record["identity"] = identity
         record["identity_source"] = identity_source(identity)
         if path == "/v1/version" and method == "GET":
+            if self._limiter is not None:
+                try:
+                    self._limiter.acquire_control(identity)
+                except RateLimited as rl:
+                    record["outcome"] = "rate_limited"
+                    record["error_code"] = "rate_limited"
+                    return rate_limited_response(rl)
             record["outcome"] = "ok"
             return Response(200, {"version": self._version, "api": API_VERSION})
+        if self._api is not None:
+            return self._api.serve(ctx, record, identity)
         record["outcome"] = "not_found"
         record["error_code"] = "not_found"
         return _error(404, "not_found", "no such endpoint")
