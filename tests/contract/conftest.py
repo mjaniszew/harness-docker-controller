@@ -1,0 +1,123 @@
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import sys
+import tempfile
+import types
+
+import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import fake_daemon as fake_daemon_mod
+
+BASE_URL = "https://127.0.0.1:8444"
+
+
+@pytest.fixture(scope="session")
+def contract_certs():
+    d = pathlib.Path(tempfile.mkdtemp(prefix="dctl-contract-certs-"))
+
+    def sh(*args):
+        return subprocess.run(
+            list(args), cwd=str(d), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode
+
+    rcs = [
+        sh(
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", "ca.key", "-out", "ca.crt", "-days", "2", "-nodes",
+            "-subj", "/CN=dockerctl-test-ca",
+        ),
+        sh(
+            "openssl", "req", "-newkey", "rsa:2048",
+            "-keyout", "server.key", "-out", "server.csr", "-nodes",
+            "-subj", "/CN=127.0.0.1",
+        ),
+    ]
+    (d / "san.cnf").write_text("subjectAltName=IP:127.0.0.1\n")
+    rcs.append(
+        sh(
+            "openssl", "x509", "-req", "-in", "server.csr",
+            "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", "server.crt", "-days", "2", "-extfile", "san.cnf",
+        )
+    )
+    if any(rc != 0 for rc in rcs):
+        pytest.skip("openssl unavailable")
+    return d
+
+
+@pytest.fixture(scope="session")
+def contract_env(contract_certs):
+    certs_dir = contract_certs
+    state_dir = pathlib.Path(tempfile.mkdtemp(prefix="dctl-contract-state-"))
+    token = secrets.token_hex(32)
+    (state_dir / "tokens").mkdir()
+    (state_dir / "tokens" / "token").write_text(token + "\n")
+    ini_path = state_dir / "dockerctl-contract.ini"
+    ini_path.write_text(
+        "[server]\n"
+        "listen_port = 8444\n"
+        "allow_loopback = true\n"
+        f"state_dir = {state_dir}\n"
+        f"cert_file = {certs_dir / 'server.crt'}\n"
+        f"key_file = {certs_dir / 'server.key'}\n"
+        "\n"
+        "[networks]\n"
+        "accept_from = testnet\n"
+        "operable = testnet\n"
+        "cache_refresh_s = 1\n"
+        "refresh_on_miss = true\n"
+        "\n"
+        "[auth]\n"
+        "boot_fail_closed = true\n"
+        f"keys = {token}\n"
+        "\n"
+        "[limits]\n"
+        "exec_start_per_min = 30\n"
+        "concurrent_execs = 4\n"
+        "compose_ops_per_min = 2\n"
+        "control_ops_per_min = 60\n"
+        "ring_buffer_bytes = 5242880\n"
+        "total_buffered_bytes = 33554432\n"
+        "logs_tail_default = 200\n"
+        "logs_tail_max = 1000\n"
+        "follow_timeout_s = 60\n"
+    )
+    net_state = state_dir / "fake-net-state.json"
+    net_state.write_text(
+        json.dumps(
+            {
+                "networks": {
+                    "testnet": {
+                        "gateway": "172.18.0.1",
+                        "containers": {
+                            "172.18.0.5": {"id": "ctr-agent", "name": "bob-the-agent"}
+                        },
+                    }
+                }
+            }
+        )
+    )
+    return types.SimpleNamespace(
+        state_dir=str(state_dir),
+        certs_dir=str(certs_dir),
+        token=token,
+        ini=str(ini_path),
+        net_state=str(net_state),
+        base_url=BASE_URL,
+    )
+
+
+@pytest.fixture(scope="module")
+def fake_daemon(contract_env):
+    runner = fake_daemon_mod.DaemonRunner(contract_env)
+    try:
+        yield runner
+    finally:
+        runner.stop()
