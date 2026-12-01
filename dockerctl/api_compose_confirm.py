@@ -24,6 +24,7 @@ from .compose_scope import (
     parse_compose_networks,
     validate_compose_file,
     validate_action,
+    validate_image_ref,
 )
 from .gate import TOKEN_TTL_S, IntentStore
 from .middleware import Response
@@ -169,9 +170,23 @@ class ApiComposeConfirm:
         except ComposeScopeError as exc:
             raise ApiError(403, exc.code, str(exc))
 
-        # 6. image allowlist on deploy (bare :latest ban, SS8.6 (a))
+        # 6. image allowlist on deploy (bare :latest ban, SS8.6 (a)).
+        #    MAJOR 10 fix: the compose-layer ref validation runs
+        #    UNCONDITIONALLY (executor-None included) BEFORE any other use
+        #    of the raw string — _compose_execute builds the override
+        #    filename from the body image, so a path-controlled write
+        #    primitive must not survive an executor=None config.
         if has_image:
             image = str(body.get("image") or "").strip()
+            allowed_repos = set(
+                str(r) for r in
+                list(getattr(getattr(self._cfg, "images", None), "allow", []) or [])
+            )
+            allowed_repos.add("bob-the-agent")
+            try:
+                validate_image_ref(image, allowed_repos)
+            except ComposeScopeError as exc:
+                raise ApiError(400, exc.code, str(exc))
             if self._executor is not None:
                 try:
                     self._executor.validate_image(image)

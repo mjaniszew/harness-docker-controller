@@ -8,6 +8,7 @@ it 1:1 (invalid_argument 400 / scope_denied 403).
 """
 
 import os
+import re
 import shlex
 
 PROJECT_PIN = "bob-the-agent"
@@ -74,6 +75,40 @@ def validate_compose_file(compose_file, allowlist):
             "compose file %r is not allowlisted" % name,
         )
     return name
+
+
+def validate_image_ref(image, allowed_repos):
+    """MAJOR 10 fix: compose-layer image-ref validation. Runs
+    UNCONDITIONALLY (executor-None mode included) BEFORE the override
+    filename is built from the raw body string. Slashes in repo names stay
+    legal (registry/repo:tag); the allowlist decides on the repo. The tag
+    must be present and NOT case-insensitively 'latest'."""
+    raw = image if isinstance(image, str) else str(image or "")
+    name = raw.strip()
+    if not name:
+        raise ComposeScopeError(
+            "image_not_allowed", "image must be a non-empty string",
+        )
+    if "\\" in name or "\x00" in name or ".." in name or re.search(r"\s", name):
+        raise ComposeScopeError(
+            "image_not_allowed",
+            "image %r contains forbidden characters (backslash, newline, "
+            "NUL, whitespace or '..')" % raw,
+        )
+    from .executor import _split_image  # reuse the registry-port-aware split
+    repo, tag = _split_image(name)
+    allowed = set(str(r) for r in (allowed_repos or ()))
+    if repo not in allowed:
+        raise ComposeScopeError(
+            "image_not_allowed", "image repo %r is not allowlisted" % (repo,),
+        )
+    if not tag or tag.lower() == "latest":
+        raise ComposeScopeError(
+            "image_not_allowed",
+            "image %r lacks an explicit immutable tag (bare/implicit :latest "
+            "rejected)" % (name,),
+        )
+    return (repo, tag)
 
 
 def parse_compose_networks(doc):
