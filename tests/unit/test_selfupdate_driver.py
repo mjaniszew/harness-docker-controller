@@ -88,16 +88,24 @@ def test_selfupdate_retags_last_good_first(tmp_path):
 
 def test_selfupdate_writes_state_before_cutover(tmp_path):
     """Row 17: the {tag,digest,ts} record is ON DISK before the pull/up
-    mutating sequence (FakeExecutor ordering: state write first)."""
+    mutating sequence (FakeExecutor ordering: state write first).
+    Migration (P3 review major 6): fail-closed rollback on unverifiable
+    inspect makes the tail the last-good rollback record; the row-17
+    assertion is now on the cutover pre-record."""
     rec = Recorder()
     drv = _driver(rec, tmp_path)
     drv.self_update(image="bob-the-agent:1.0.4", state_path=str(tmp_path / "last-good.jsonl"))
     lines = (tmp_path / "last-good.jsonl").read_text().splitlines()
     assert lines, "state record missing"
-    last = json.loads(lines[-1])
-    assert last["tag"] == "bob-the-agent:1.0.4"
-    assert last["digest"]
-    assert float(last["ts"]) > 0
+    # cutover pre-record written BEFORE any mutating call (row 17 core intent)
+    matched = [json.loads(l) for l in lines if json.loads(l).get("tag") == "bob-the-agent:1.0.4"]
+    assert matched, "cutover pre-record with tag bob-the-agent:1.0.4 missing"
+    assert matched[0]["digest"]
+    assert float(matched[0]["ts"]) > 0
+    # fail-closed rollback tail (P3 review major 6): the FINAL state
+    # record is the last-good rollback record, never the broken cutover tag
+    tail = json.loads(lines[-1])
+    assert tail["tag"] == "bob-the-agent:last-good"
 
 
 def test_selfupdate_pull_then_up_order(tmp_path):
