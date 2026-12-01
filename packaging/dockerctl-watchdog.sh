@@ -44,6 +44,17 @@ log() {
         "$(date -u +%Y-%m-%dT%H:%M:%S%z)" "$1" "$2"
 }
 
+# Flock diagnosis (P3 review major 9, verified empirically): not a lock bug.
+# The script holds the flock for ZERO time after acquiring (no post-acquire
+# hold section), so with 8 lab-harness probes spawned in a tight loop the
+# mutual-exclusion window collapses and winner count scales with spawn spread
+# (observed 6 POST-LOCK / 2 skip_busy at ~0 spread; hold-carrying probes at
+# 40 ms and 500 ms hold always showed 1 winner / 7 skip_busy). In production
+# the systemd timer fires every 30 s: two instances can only overlap during a
+# slow recreate (the only section that holds the lock meaningfully), where
+# the -n skip is the designed behavior. The 8-way race is a lab-harness
+# lifetime artifact (probes living ~0 ms), not a script defect; repro kept
+# at /tmp/p3-review/probe-flock-race.py.
 # --- 1. single-writer: only ONE watchdog instance acts at a time ---
 exec 9>"$STATE_DIR/watchdog.lock" 2>/dev/null || {
     log "lock_unavailable" '{"detail":"state dir unreadable"}'
