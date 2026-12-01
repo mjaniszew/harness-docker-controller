@@ -20,6 +20,19 @@ ACTION_ENUM = frozenset({"build", "up", "down", "restart", "logs"})
 # a deploy/self-update regardless of pull (pull is orthogonal to the gate).
 DANGEROUS = frozenset({"down"})
 
+# P3fix major 8: the pinned API error code a PRESENT-but-unreadable compose
+# file refuses with (mapped to 400 by the API layer).
+COMPOSE_FILE_UNREADABLE = "compose_file_unreadable"
+
+# P3fix major 8: anchor/alias/merge syntax the PROD fallback mini-parser
+# cannot resolve (anchors `&name`, aliases `*name`, merge keys `<<:`).
+_ANCHOR_ALIAS_RE = re.compile(
+    r"^\s*<<"                          # merge key at line start
+    r"|^\s*&"                          # anchor token at line start
+    r"|^\s*\*"                         # alias token at line start
+    r"|(?::\s|\[)\s*[*&][^\s\]\,]*",   # &anchor / *alias after ': ' or '['
+)
+
 
 class ComposeScopeError(Exception):
     """Validation failure with the pinned API error code."""
@@ -27,6 +40,48 @@ class ComposeScopeError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = str(code)
+
+
+def compose_doc_readability(doc, raw):
+    """P3fix major 8: FAIL-CLOSED readability guard for a PRESENT compose
+    file. Raises ComposeScopeError('compose_file_unreadable') when the
+    file cannot yield a verifiable service-level network surface:
+      - raw empty/whitespace-only (present but EMPTY content);
+      - any non-comment line carrying anchor/alias/merge syntax (the prod
+        mini-parser cannot resolve merges; conservative is safe — running
+        the scan on raw in BOTH parse paths keeps PyYAML-available test
+        semantics identical to the prod shape);
+      - the parsed doc declares no `services:` section or declares it with
+        ZERO service entries (service-level network surface unverifiable).
+    ABSENT files never reach this guard (OSError -> empty doc upstream).
+    Service entries WITHOUT network keys remain acceptable (today's
+    semantics; no extra strictness beyond the review's scope)."""
+    raw = raw if isinstance(raw, str) else str(raw or "")
+    if not raw.strip():
+        raise ComposeScopeError(
+            COMPOSE_FILE_UNREADABLE,
+            "compose file is present but empty; unverifiable network "
+            "surface (fail-closed)",
+        )
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if _ANCHOR_ALIAS_RE.search(line):
+            raise ComposeScopeError(
+                COMPOSE_FILE_UNREADABLE,
+                "compose file uses anchor/alias/merge syntax (the fallback "
+                "parser cannot resolve it); refused fail-closed",
+            )
+    doc = doc if isinstance(doc, dict) else {}
+    services = doc.get("services")
+    if not isinstance(services, dict) or not services:
+        raise ComposeScopeError(
+            COMPOSE_FILE_UNREADABLE,
+            "compose file declares no services; unverifiable network "
+            "surface (fail-closed)",
+        )
+    return True
 
 
 def validate_action(action):

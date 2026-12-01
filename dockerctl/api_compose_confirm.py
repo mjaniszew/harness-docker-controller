@@ -20,6 +20,7 @@ from .compose_scope import (
     ComposeScopeError,
     classify_action,
     compose_cli_argv,
+    compose_doc_readability,
     enforce_project_pin,
     networks_within_operable,
     parse_compose_networks,
@@ -163,8 +164,15 @@ class ApiComposeConfirm:
         # 5. compose network validation BEFORE the executor (row 28): parse
         #    the pinned project's compose file; networks + network_mode must
         #    resolve within operable (up/deploy included)
+        #    P3fix major 8: a PRESENT-but-unreadable compose file fails
+        #    CLOSED — _read_compose_doc raises ComposeScopeError
+        #    (code compose_file_unreadable) and maps to 400; only the
+        #    ABSENT-file OSError path keeps the empty-doc acceptance.
         operable = [str(n) for n in (self._cfg.networks.operable or [])]
-        doc = self._read_compose_doc(pinned_dir, validated_file)
+        try:
+            doc = self._read_compose_doc(pinned_dir, validated_file)
+        except ComposeScopeError as exc:
+            raise ApiError(400, exc.code, str(exc))
         parsed = parse_compose_networks(doc)
         try:
             networks_within_operable(parsed, operable, action=action)
@@ -202,8 +210,55 @@ class ApiComposeConfirm:
 
     def _read_compose_doc(self, pinned_dir, compose_file):
         """Minimal stdlib compose parse: try PyYAML (absent in prod) then a
-        tiny indentation-based parser for the service networks subset."""
+        tiny indentation-based parser for the service networks subset.
+
+        P3fix major 8: a PRESENT-but-unreadable file FAILS CLOSED with
+        ComposeScopeError('compose_file_unreadable') — a PyYAML parse
+        error, a non-dict load (None for empty content) and the
+        mini-parser's unreadable surface never fall through to the empty
+        doc. The ABSENT-file path (OSError -> empty doc) is UNCHANGED, and
+        the fail-closed readability guard (compose_scope module) runs on
+        raw + doc in BOTH parse paths so PyYAML-available test semantics
+        stay identical to prod."""
         import re as _re
+
+        def _miniparse():
+            # indentation-based fallback: services.X.networks: [..] / network_mode
+            section = None
+            service = None
+            for line in raw.splitlines():
+                if not line.strip() or line.strip().startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                text = line.strip()
+                if indent == 0 and text.endswith(":"):
+                    section = text[:-1]
+                    service = None
+                    continue
+                if section == "services" and indent == 2 and text.endswith(":"):
+                    service = text[:-1]
+                    doc["services"].setdefault(service, {})
+                    continue
+                if section == "services" and service is not None and indent >= 4:
+                    m = _re.match(r"(networks|network_mode):\s*(.*)$", text)
+                    if m:
+                        key, value = m.group(1), m.group(2).strip()
+                        if key == "networks":
+                            names = []
+                            if value.startswith("["):
+                                inner = value.strip("[]")
+                                names = [n.strip() for n in inner.split(",") if n.strip()]
+                            elif value:
+                                names = [value]
+                            doc["services"][service].setdefault("networks", [])
+                            doc["services"][service]["networks"].extend(names)
+                        else:
+                            doc["services"][service]["network_mode"] = value
+                if section == "networks" and indent == 2 and text.endswith(":"):
+                    name = text[:-1]
+                    doc["networks"][name] = {}
+            return doc
+
         path = os.path.join(str(pinned_dir), str(compose_file))
         doc = {"services": {}, "networks": {}}
         try:
@@ -213,50 +268,34 @@ class ApiComposeConfirm:
             return doc  # absent file: empty doc (nothing to validate)
         try:
             import yaml  # type: ignore  # test-only affordance; stdlib-only prod
-            loaded = yaml.safe_load(raw)
-            if isinstance(loaded, dict):
-                return {
-                    "services": loaded.get("services") or {},
-                    "networks": loaded.get("networks") or {},
-                }
         except ImportError:
-            pass
-        except Exception:
-            return doc
-        # indentation-based fallback: services.X.networks: [..] / network_mode
-        section = None
-        service = None
-        for line in raw.splitlines():
-            if not line.strip() or line.strip().startswith("#"):
-                continue
-            indent = len(line) - len(line.lstrip(" "))
-            text = line.strip()
-            if indent == 0 and text.endswith(":"):
-                section = text[:-1]
-                service = None
-                continue
-            if section == "services" and indent == 2 and text.endswith(":"):
-                service = text[:-1]
-                doc["services"].setdefault(service, {})
-                continue
-            if section == "services" and service is not None and indent >= 4:
-                m = _re.match(r"(networks|network_mode):\s*(.*)$", text)
-                if m:
-                    key, value = m.group(1), m.group(2).strip()
-                    if key == "networks":
-                        names = []
-                        if value.startswith("["):
-                            inner = value.strip("[]")
-                            names = [n.strip() for n in inner.split(",") if n.strip()]
-                        elif value:
-                            names = [value]
-                        doc["services"][service].setdefault("networks", [])
-                        doc["services"][service]["networks"].extend(names)
-                    else:
-                        doc["services"][service]["network_mode"] = value
-            if section == "networks" and indent == 2 and text.endswith(":"):
-                name = text[:-1]
-                doc["networks"][name] = {}
+            yaml = None
+        if yaml is not None:
+            # P3fix major 8: safe_load raising ANY Exception or returning
+            # a non-dict (None for empty content) fails CLOSED here — no
+            # fallthrough to the mini-parser under an unreadable load.
+            try:
+                loaded = yaml.safe_load(raw)
+            except Exception as exc:  # yaml.YAMLError et al: fail-closed
+                raise ComposeScopeError(
+                    "compose_file_unreadable",
+                    "compose file %s cannot be parsed by PyYAML (%s); "
+                    "refused fail-closed" % (str(compose_file), type(exc).__name__),
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise ComposeScopeError(
+                    "compose_file_unreadable",
+                    "compose file %s did not load as a YAML mapping (%s); "
+                    "refused fail-closed"
+                    % (str(compose_file), type(loaded).__name__),
+                )
+            doc = {
+                "services": loaded.get("services") or {},
+                "networks": loaded.get("networks") or {},
+            }
+        else:
+            doc = _miniparse()
+        compose_doc_readability(doc, raw)  # P3fix major 8 fail-closed guard
         return doc
 
     def _compose_execute(self, record, identity, action, compose_file,
