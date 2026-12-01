@@ -123,20 +123,28 @@ def networks_within_operable(parsed, operable, action="build"):
 
 def compose_cli_argv(action, compose_file, pinned_dir, extra_files=(), image=None,
                      pull=False, agent_project_dir=None, timeout_s=None):
-    """The ONE compose argv shape: --project-directory ALWAYS the pinned
-    host path; compose files passed as basenames resolved UNDER the pinned
-    dir (agent-supplied absolute paths are structurally ignored)."""
+    """The ONE compose argv shape (plan row 7): the `compose` subcommand
+    FIRST (the API layer prepends only `docker`), --project-directory
+    ALWAYS the pinned host path; compose files passed as basenames
+    resolved UNDER the pinned dir (agent-supplied absolute paths are
+    structurally ignored); `up` is DETACHED (-d)."""
     validate_action(action)
     del agent_project_dir  # never honored: the pin is a module constant
-    argv = [
+    # P3-fix blocker 1: "docker" is prepended by the API layer; the compose
+    # plugin subcommand leads the args (plan row 7), and up runs DETACHED.
+    argv = ["compose"]
+    argv.extend([
         "--project-directory", str(pinned_dir),
         "-f", os.path.join(str(pinned_dir), str(compose_file)),
-    ]
+    ])
     for extra in extra_files or ():
         argv.extend(["-f", os.path.join(str(pinned_dir), str(extra))])
     argv.append(str(action))
     if action == "up":
+        argv.append("-d")
         if pull:
             argv.append("--pull")
-            argv.append("always" if str(pull) == "always" else "missing")
+            # bool True and "always" both mean the policy pull (the API maps
+            # body["pull"] through bool() before calling this builder).
+            argv.append("always" if str(pull).lower() != "missing" else "missing")
     return argv

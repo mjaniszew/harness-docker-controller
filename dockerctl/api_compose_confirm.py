@@ -256,13 +256,14 @@ class ApiComposeConfirm:
                 str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl")),
                 "override-%s.yaml" % body.get("image"),
             )
+        # P3-fix blocker 1: the pull pair lives INSIDE compose_cli_argv now
+        # (single argv shape; no API-level append to avoid duplicates).
         argv = compose_cli_argv(
             action=action, compose_file=compose_file, pinned_dir=pinned_dir,
             extra_files=([override] if override else ()),
+            pull=pull,
         )
-        base_job_argv = ["docker"] + argv + (
-            ["--pull", "always"] if (action == "up" and pull) else []
-        )
+        base_job_argv = ["docker"] + argv
         self._record_executor_call(base_job_argv)
 
         job_id = uuid.uuid4().hex
