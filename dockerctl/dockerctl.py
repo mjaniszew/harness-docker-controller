@@ -427,6 +427,11 @@ class Daemon:
             contract=self._contract,
             ttl_cap_s=int(getattr(cfg.limits, "run_ttl_cap_s", 3600)),
             membership_recheck=_recheck,
+            # P2R2 FIX 3: per-iteration bounded-poll slice for finish_ephemeral
+            # (getattr-only: NOT a strict-loader ini key)
+            runner_max_slice_s=float(
+                getattr(cfg.limits, "docker_runner_slice_s", 5.0) or 5.0
+            ),
         )
         self._adoption_slots = AdoptionSlots()
         self._reconciler = Reconciler(
@@ -469,6 +474,21 @@ class Daemon:
             )
         except Exception as exc:
             self._audit.log("warning", "reconcile_failed", error=repr(exc))
+        # P2R2 FIX 1 wiring (AFTER the boot reconcile): the reconciler's
+        # adoption-slot watcher is the production observability loop — it
+        # releases adoption slots and flips registry rows when boot-adopted
+        # RUNNING containers go terminal (before this, release() had no
+        # production call site and N live adoptees permanently shrank the
+        # effective concurrency cap). Interval from config with a default
+        # (getattr-only: NOT a strict-loader ini key); the watcher shares
+        # the daemon stop event so shutdown ends its loop.
+        try:
+            self._reconciler.start_watcher(
+                float(getattr(cfg.limits, "watch_interval_s", 5.0) or 5.0),
+                stop_event=self._stop_event,
+            )
+        except Exception as exc:
+            self._audit.log("warning", "watcher_start_failed", error=repr(exc))
 
     def _on_signal(self, signum, frame):
         self.stop()
@@ -532,6 +552,12 @@ class Daemon:
                 self._api.wait_jobs_terminal(2.0)
             except Exception as exc:
                 self._audit.log("warning", "drain_failed", error=repr(exc))
+        if self._reconciler is not None:
+            # P2R2 FIX 1: end the adoption-slot watcher loop with the daemon
+            try:
+                self._reconciler.stop_watcher()
+            except Exception:
+                pass
         for thread in threads:
             thread.join(timeout=2.0)
         self._audit.log("info", "daemon_stopped")

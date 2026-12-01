@@ -1,4 +1,5 @@
-"""Job machinery: ring buffers, supervisor, registry, reconcile (stdlib only)."""
+"""Job machinery: ring buffers, supervisor, registry, reconcile + the
+adoption-slot watcher (stdlib only)."""
 
 import datetime
 import json
@@ -394,6 +395,23 @@ class Reconciler:
     RUNNING adoptee takes one anonymous AdoptionSlots slot.
 
     reconcile() returns (adopted, reaped, skipped).
+
+    Adoption-slot lifecycle (P2R2, review NEW-ISSUE #1): boot reconcile
+    alone left adopted RUNNING rows registered RUNNING FOREVER — their slot
+    was never released (release() had zero production call sites), so after
+    one restart with N >= concurrent_execs live adoptees every new start
+    was bricked with 429 until daemon restart. start_watcher() runs ONE
+    daemon thread (production observability loop) that periodically inspects
+    each adopted (reconciled=True, state=running) registry row through the
+    runner and, when the container is gone (inspect rc != 0) or no longer
+    running, transitions the row (exited + exit code from the inspect
+    payload when available, else lost) and calls adoption_slots.release()
+    EXACTLY ONCE for that job_id (critical-section state re-check makes the
+    transition idempotent under concurrent passes / flips by others). The
+    watcher NEVER reaps: inspect + registry updates + slot release only (no
+    ps, no rm — reaping stays boot-only, M5 semantics preserved).
+    stop_watcher() joins the thread cleanly (bounded join, daemon thread);
+    it is a safe no-op when the watcher was never started.
     """
 
     PS_ARGV = [
@@ -408,6 +426,12 @@ class Reconciler:
         self._runner = runner
         self._registry = registry
         self._adoption_slots = adoption_slots
+        # adoption-slot watcher state (P2R2 FIX 1)
+        self._watch_thread = None
+        self._watch_stop = None
+        self._watch_interval = 5.0
+        self._release_terminal = True
+        self._watched_lock = threading.Lock()
 
     @staticmethod
     def _norm(res):
@@ -553,3 +577,99 @@ class Reconciler:
                 # job_id label): never adopted, never reaped — left alone
                 skipped += 1
         return (adopted, reaped, skipped)
+
+    # ---- adoption slot watcher (P2R2 FIX 1) ----
+
+    def start_watcher(self, interval_s, stop_event=None, release_terminal=True):
+        """Start the adoption-slot watcher: ONE daemon thread (named
+        "reconciler-watcher") looping stop_event.wait(interval_s) and, on
+        each wake, running ONE bounded watcher pass (per-pass exceptions
+        swallowed — never crash the loop). A stop_event=None watcher owns
+        its own Event. release_terminal=False keeps the pass inspect-only
+        (no registry transitions, no slot releases). Restarting on an
+        already-live watcher is a no-op."""
+        interval = max(float(interval_s), 0.001)
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            return
+        self._watch_stop = stop_event if stop_event is not None else threading.Event()
+        self._watch_interval = interval
+        self._release_terminal = bool(release_terminal)
+        self._watch_thread = threading.Thread(
+            target=self._watch_loop, name="reconciler-watcher", daemon=True
+        )
+        self._watch_thread.start()
+
+    def stop_watcher(self):
+        """Stop the watcher: set the stop event and join the thread with a
+        bounded join (interval + 1 s). Safe no-op when never started."""
+        thread = self._watch_thread
+        if self._watch_stop is not None:
+            self._watch_stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(self._watch_interval, 0.0) + 1.0)
+        self._watch_thread = None
+
+    def _watch_loop(self):
+        interval = self._watch_interval
+        stop = self._watch_stop
+        while not stop.wait(interval):
+            try:
+                self._watcher_pass()
+            except Exception:
+                pass  # a broken pass never kills the loop
+
+    def _watcher_pass(self):
+        """Bounded per-adoptee pass: inspect-only + registry update + slot
+        release. Iterates registry rows with reconciled=True and state
+        RUNNING; `docker inspect <target>` through the runner decides:
+        rc != 0 -> container gone -> lost; rc == 0 with a non-running
+        Status -> exited (+ exit_code from the payload when present).
+        The transition + release happen in ONE critical section guarded by
+        self._watched_lock with a CURRENT-state re-check, so a row flipped
+        by someone else concurrently is not double-released."""
+        if self._runner is None or self._registry is None:
+            return
+        for rec in self._registry.all_records():
+            try:
+                job_id = str(rec.get("job_id") or "")
+                if not job_id or rec.get("reconciled") is not True:
+                    continue
+                if rec.get("state") != RUNNING:
+                    continue  # only adopted RUNNING rows are handled
+                target = rec.get("target")
+                res = self._runner(["inspect", str(target or job_id)])
+                rc, stdout, _stderr = self._norm(tuple(res))
+                if rc != 0:
+                    # container gone from the engine -> registered-lost
+                    new_state, new_exit = LOST, None
+                else:
+                    payload = None
+                    try:
+                        parsed = json.loads(stdout)
+                        if isinstance(parsed, list) and parsed:
+                            payload = parsed[0]
+                    except (TypeError, ValueError):
+                        payload = None
+                    status = str(
+                        ((payload or {}).get("State") or {}).get("Status") or ""
+                    )
+                    if status == RUNNING:
+                        continue  # still running: touch nothing
+                    new_state = EXITED
+                    new_exit = ((payload or {}).get("State") or {}).get("ExitCode")
+                if not self._release_terminal:
+                    continue  # inspect-only pass: observe, no mutations
+                with self._watched_lock:
+                    cur = self._registry.get(job_id)
+                    if cur is None or cur.get("state") != RUNNING:
+                        # already flipped (by another pass or by the api):
+                        # never release twice for the same job_id
+                        continue
+                    fields = {"state": new_state}
+                    if new_state == EXITED:
+                        fields["exit_code"] = new_exit
+                    self._registry.update(job_id, **fields)
+                    if self._adoption_slots is not None:
+                        self._adoption_slots.release()
+            except Exception:
+                continue  # per-row best effort; the loop stays alive

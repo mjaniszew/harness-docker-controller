@@ -60,18 +60,40 @@ def _split_image(image):
 
 
 class DockerExecutor:
-    """Records every docker subcommand argv in .calls before delegating."""
+    """Records every docker subcommand argv in .calls before delegating.
+
+    Per-iteration bounding (P2R2 M4 remainder): bounded wait iterations are
+    invoked with an explicit timeout_s kwarg (runners that reject it fall
+    back to the positional shape once; the supported signature is cached on
+    the instance). A runner EXCEPTION is converted to the runner-level
+    failure sentinel (125, "", "runner exception: ...") — never propagating,
+    never an rc=0 masquerade — so finish_ephemeral's bounded poll loop can
+    retry slices until the clock deadline.
+    """
 
     DEFAULT_TTL_CAP = 3600
+    RUNNER_MAX_SLICE_S = 5.0
 
     def __init__(self, runner=None, argv_allowlist=None, contract=False,
-                 ttl_cap_s=None, clock=time.monotonic, membership_recheck=None):
+                 ttl_cap_s=None, clock=time.monotonic, membership_recheck=None,
+                 runner_max_slice_s=None):
         self._runner = runner if runner is not None else real_docker_runner
         self._allow = set(argv_allowlist or [])
         self._contract = bool(contract)
         self._ttl_cap = int(ttl_cap_s) if ttl_cap_s is not None else self.DEFAULT_TTL_CAP
         self._clock = clock if clock is not None else time.monotonic
         self._recheck = membership_recheck
+        try:
+            self._max_slice = (
+                float(runner_max_slice_s)
+                if runner_max_slice_s is not None
+                else self.RUNNER_MAX_SLICE_S
+            )
+        except (TypeError, ValueError):
+            self._max_slice = self.RUNNER_MAX_SLICE_S
+        if self._max_slice <= 0:
+            self._max_slice = self.RUNNER_MAX_SLICE_S
+        self._runner_sig = "unknown"  # "kw" | "pos" | "unknown"
         self.calls = []
         self._lock = threading.Lock()
 
@@ -86,11 +108,37 @@ class DockerExecutor:
     def add_allow(self, repo):
         self._allow.add(str(repo))
 
-    def _run(self, argv):
+    def _run(self, argv, timeout_s=None):
+        """Recorded + delegated docker subcommand (recorded BEFORE delegating).
+
+        timeout_s=None keeps the historical positional-only runner
+        invocation (2-tuple/3-tuple stubs keep working unchanged). A bounded
+        call tries self._runner(argv, timeout_s=timeout_s) first; when the
+        runner rejects the kwarg (TypeError) it falls back to the plain
+        positional form and caches the signature ("pos" — never retried
+        with the kwarg; "kw" — always kwarg-bounded). A runner EXCEPTION
+        (TimeoutExpired/OSError/anything) is NEVER propagated and NEVER
+        turned into rc=0: it is converted to the runner-level-failure
+        sentinel (125, "", "runner exception: ...") which bounded wait
+        iterations (finish_ephemeral) treat as a slice and retry until the
+        clock deadline.
+        """
         argv = [str(tok) for tok in argv]
         with self._lock:
             self.calls.append(list(argv))
-        res = self._runner(list(argv))
+        try:
+            if timeout_s is None or self._runner_sig == "pos":
+                res = self._runner(list(argv))
+            else:
+                try:
+                    res = self._runner(list(argv), timeout_s=float(timeout_s))
+                    if self._runner_sig == "unknown":
+                        self._runner_sig = "kw"
+                except TypeError:
+                    self._runner_sig = "pos"
+                    res = self._runner(list(argv))
+        except Exception as exc:
+            return (125, "", "runner exception: %r" % (exc,))
         try:
             return _normalize_runner_result(tuple(res))
         except TypeError:
@@ -183,12 +231,24 @@ class DockerExecutor:
     def finish_ephemeral(self, cid, ttl_s=None):
         """docker wait + rm -f epilogue; returns the captured exit code.
 
-        Bounded-poll shape (item 4.2): each iteration calls the runner with
-        its own short timeout; the loop is bounded by the clock deadline
-        t0 + ttl_s. When the deadline passes while the container is still
-        running: rm -f through the seam + TtlExceeded(container_id=cid).
-        A wait iteration's runner failure (rc != 0, deadline NOT passed) is
-        NEVER swallowed to exit code 0: rm still happens + ExecutorError.
+        Bounded-poll shape (item 4.2, implemented truthfully since P2R2):
+        EVERY wait iteration calls the runner with its own short timeout
+        slice (min(remaining ttl, runner_max_slice_s)) and the loop is
+        bounded by the clock deadline t0 + ttl_s (self._clock for the TTL
+        deadline; time.monotonic measures the real per-iteration wall time
+        so fake/jumping clocks only feed the deadline). Slice handling:
+          - a runner EXCEPTION (converted by _run to the rc=125
+            "runner exception:" sentinel) is a slice attempt: LOOP and
+            retry until the deadline — never a propagating error;
+          - any other rc != 0 whose iteration wall time reached the
+            iteration budget is a slice overrun: LOOP and retry (the
+            deadline pre-check of a later pass raises TtlExceeded);
+          - any other rc != 0 with the deadline NOT passed is a genuine
+            failure: rm still happens + ExecutorError (NEVER exit 0).
+        When the deadline passes while the container is still running:
+        rm -f through the seam + TtlExceeded(container_id=cid) (existing
+        semantics preserved). wait_and_remove keeps the same return
+        contract (exit code int).
         """
         cid = str(cid)
         deadline = (
@@ -205,7 +265,16 @@ class DockerExecutor:
         while True:
             if deadline is not None and self._clock() >= deadline:
                 _ttl_expired()
-            rc, stdout, stderr = self._run(["wait", cid])
+            if deadline is not None:
+                budget = min(deadline - self._clock(), self._max_slice)
+            else:
+                budget = self._max_slice
+            if budget <= 0:
+                _ttl_expired()
+            wall0 = time.monotonic()
+            rc, stdout, stderr = self._run(["wait", cid], timeout_s=budget)
+            wall = time.monotonic() - wall0
+            raised = str(stderr or "").startswith("runner exception:")
             if deadline is not None and self._clock() >= deadline:
                 _ttl_expired()
             if rc == 0:
@@ -215,8 +284,13 @@ class DockerExecutor:
                     code = 0
                 self.remove(cid)
                 return code
-            # runner-level wait failure (incl. the real runner's rc=125):
-            # distinct from ttl — never exit code 0
+            # slice handling: a raised runner exception or a runner call
+            # that overran its iteration budget is a slice-timeout — retry
+            # (the loop-head deadline check trips TtlExceeded in time).
+            # Everything else, deadline not passed: a GENUINE wait failure —
+            # distinct from ttl — never exit code 0.
+            if raised or wall >= budget:
+                continue
             self.remove(cid)
             raise ExecutorError(
                 "docker wait failed rc=%s out=%r err=%r"

@@ -890,24 +890,39 @@ class Api:
                     )
             except TtlExceeded as exc:
                 # runtime TTL expiry in the async path: state lost +
-                # run_ttl_expired, exit_code stays None (never masquerade)
+                # run_ttl_expired, exit_code stays None (never masquerade).
+                #
+                # INVARIANT (P2R2 NEW-ISSUE from Run A): the epilogue must
+                # NEVER overwrite a terminal row (cancelled/exited/lost/
+                # reaped). The current record is re-read first and only a
+                # live RUNNING row may be flipped to lost here — a run
+                # cancelled (DELETE) while this docker-wait is in flight
+                # stays cancelled forever; error_code/exit_code of a
+                # terminal row are never touched by the epilogue.
                 try:
-                    self._registry.update(
-                        job_id,
-                        state="lost",
-                        error=str(exc),
-                        error_code="run_ttl_expired",
-                    )
+                    cur = self._registry.get(job_id)
+                    if cur is not None and cur.get("state") == RUNNING:
+                        self._registry.update(
+                            job_id,
+                            state="lost",
+                            error=str(exc),
+                            error_code="run_ttl_expired",
+                        )
                 except Exception:
                     pass
             except ExecutorError as exc:
+                # Same INVARIANT as the TtlExceeded handler above: never
+                # overwrite a terminal row from the epilogue; a cancelled
+                # row survives a failing epilogue wait untouched.
                 try:
-                    self._registry.update(
-                        job_id,
-                        state="lost",
-                        error=str(exc),
-                        error_code="run_create_failed",
-                    )
+                    cur = self._registry.get(job_id)
+                    if cur is not None and cur.get("state") == RUNNING:
+                        self._registry.update(
+                            job_id,
+                            state="lost",
+                            error=str(exc),
+                            error_code="run_create_failed",
+                        )
                 except Exception:
                     pass
             except Exception:
