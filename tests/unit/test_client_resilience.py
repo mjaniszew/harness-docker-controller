@@ -303,7 +303,7 @@ def test_row2_client_timeout_deadline(slow_stub):
     from client.dockerctl_client import ClientTimeoutError
 
     client = _make_client(
-        slow_stub, timeout_s=10.0, max_retries=1, backoff_s=0.01
+        slow_stub, timeout_s=1.0, max_retries=1, backoff_s=0.01
     )
 
     start = time.monotonic()
@@ -349,8 +349,15 @@ def _free_unbound_port():
 def test_row3_client_degraded_mode_report():
     port = _free_unbound_port()
     base = "http://127.0.0.1:%d" % port
-    client = _make_client(None, base_url=base, max_retries=2,
-                          backoff_s=0.01, backoff_max_s=0.02)
+    from client.dockerctl_client import DockerCtlClient
+
+    # Construct on an explicit base URL without needing a stub server
+    # (RED-side mechanical fix: the helper evaluated `server.base_url`
+    # on server=None before kwargs could supply the override).
+    client = DockerCtlClient(
+        base, secrets_dir=None, token="token-" + "x" * 60, ca_file=None,
+        max_retries=2, backoff_s=0.01, backoff_max_s=0.02
+    )
 
     # Never raises: unreachable daemon -> degraded result object.
     result = client.health()
