@@ -129,7 +129,18 @@ def test_blocker3_counting_path_reaches_threshold_under_dash(tmp_path):
         assert out.strip(), "run %d silent" % i
     fcount = state / "watchdog" / "fail-count"
     assert fcount.is_file(), "fail-count never written"
-    assert int(fcount.read_text().strip() or "0") >= 4
+    incidents = state / "watchdog" / "incidents.jsonl"
+    # The stub accepts every docker call, so run #4 reaches the threshold,
+    # runs the recreate, and RESETS fail-count (correct behavior). The
+    # first-install proof is the full chain: counting incremented to the
+    # threshold, the incident record was written, and the recreate branch
+    # never aborted rc=2.
+    assert incidents.is_file(), "recreate/incident never reached the threshold"
+    incident_lines = [
+        json.loads(l) for l in incidents.read_text().splitlines() if l.strip()
+    ]
+    assert incident_lines and incident_lines[-1].get("failures") in (4, 5), incident_lines
+    assert incident_lines[-1].get("action") == "recreate-last-good", incident_lines
 
 
 def _run(env, state, stub):

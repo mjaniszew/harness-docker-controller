@@ -27,6 +27,12 @@ THRESHOLD="${DOCKERCTL_FAIL_THRESHOLD:-4}"
 START_PERIOD_S="${DOCKERCTL_START_PERIOD_S:-120}"
 PROJECT_NAME="${DOCKERCTL_PROJECT_NAME:-bob-the-agent}"
 
+# P3-fix blocker 3: create the watchdog state dir BEFORE its first use
+# (fail-count truncate at skip_inflight/healthy/counting and the lock
+# file). Without this a FIRST-INSTALL run under dash (/bin/sh) aborts or
+# silently drops the writes before the recreate branch's own mkdir.
+mkdir -p "$STATE_DIR/watchdog" 2>/dev/null || true
+
 STATE_FILE="$STATE_DIR/last-good.jsonl"
 INCIDENTS="$STATE_DIR/watchdog/incidents.jsonl"
 OVERRIDE="$STATE_DIR/watchdog-override.yaml"
