@@ -58,6 +58,16 @@ class ApiComposeConfirm:
         intent_id = body.get("intent_id")
         store = self._gate_store()
         now = time.monotonic()
+        # P3-fix blocker 2: the host-side approve step-3 body the SHIPPED
+        # helper posts ({"approve": <intent_id>}) marks the intent
+        # approved; unknown/expired intents mirror the store's own accept
+        # rule as 403 confirm_expired.
+        approve_id = body.get("approve")
+        if approve_id is not None and intent_id is None:
+            if not store.approve(str(approve_id), now=now):
+                raise ApiError(403, "confirm_expired", "unknown or expired intent")
+            record["outcome"] = "ok"
+            return Response(200, {"intent_id": str(approve_id), "status": "approved"})
         if intent_id is None:
             # step 1: NEW intent (op + payload)
             op = body.get("op")
