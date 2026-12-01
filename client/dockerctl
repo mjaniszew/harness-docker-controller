@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""dockerctl CLI: thin argparse wrapper over the standalone client module.
+
+Exit codes: 0 success, 1 structured client failure (not-ok result, timeout,
+or other client error), 2 argparse misuse. JSON goes to stdout for success
+and to stderr for failures; Authorization/token material is never printed.
+"""
+
+import argparse
+import json
+import os
+import sys
+
+try:
+    from dockerctl_client import (
+        ClientTimeoutError,
+        DockerCtlClient,
+        DockerCtlClientError,
+    )
+except ImportError:
+    from client.dockerctl_client import (
+        ClientTimeoutError,
+        DockerCtlClient,
+        DockerCtlClientError,
+    )
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog="dockerctl",
+        description="Agent-side client for the dockerctl v1 API (bounded "
+                    "retries with backoff, one-absorbed 403 "
+                    "source_network_denied after a recreate, degraded-mode "
+                    "reporting for unreachable daemons).")
+    parser.add_argument(
+        "--base-url", default=os.environ.get("DOCKERCTL_BASE_URL"),
+        help="daemon base URL (default: env DOCKERCTL_BASE_URL)")
+    parser.add_argument(
+        "--token", default=os.environ.get("DOCKERCTL_TOKEN"),
+        help="explicit bearer token (default: env DOCKERCTL_TOKEN; when "
+             "omitted the secrets-dir token file applies; never logged)")
+    parser.add_argument(
+        "--secrets-dir", default=os.environ.get("DOCKERCTL_SECRETS_DIR"),
+        help="secrets directory holding the token file (default: env "
+             "DOCKERCTL_SECRETS_DIR)")
+    parser.add_argument(
+        "--ca-file", default=os.environ.get("DOCKERCTL_CA_FILE"),
+        help="CA bundle for TLS verification (default: env DOCKERCTL_CA_FILE)")
+    parser.add_argument(
+        "--timeout-s", type=float, default=None,
+        help="per-attempt timeout in seconds (client default 10.0)")
+    parser.add_argument(
+        "--max-retries", type=int, default=None,
+        help="bounded retry budget (client default 2)")
+    parser.add_argument(
+        "--backoff-s", type=float, default=None,
+        help="base backoff seconds (client default 0.5)")
+    parser.add_argument(
+        "--backoff-max-s", type=float, default=None,
+        help="backoff cap seconds (client default 8.0)")
+    parser.add_argument(
+        "--per-request-timeout-s", type=float, default=None,
+        help="optional per-request deadline override passed to request()")
+    subparsers = parser.add_subparsers(dest="command", metavar="{health,jobs}")
+    subparsers.add_parser("health", help="GET /health: daemon liveness")
+    subparsers.add_parser("jobs", help="GET /v1/jobs: in-flight job registry")
+    return parser
+
+
+def _client_kwargs(args):
+    kwargs = {}
+    if args.timeout_s is not None:
+        kwargs["timeout_s"] = args.timeout_s
+    if args.max_retries is not None:
+        kwargs["max_retries"] = args.max_retries
+    if args.backoff_s is not None:
+        kwargs["backoff_s"] = args.backoff_s
+    if args.backoff_max_s is not None:
+        kwargs["backoff_max_s"] = args.backoff_max_s
+    return kwargs
+
+
+def _emit_json(stream, payload):
+    stream.write(json.dumps(payload) + "\n")
+    stream.flush()
+
+
+def main(argv=None):
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.error("a subcommand is required (health|jobs)")
+    if not (args.base_url and args.base_url.strip()):
+        parser.error("--base-url is required when env DOCKERCTL_BASE_URL is "
+                     "unset")
+
+    client = DockerCtlClient(
+        args.base_url,
+        secrets_dir=args.secrets_dir,
+        token=args.token,
+        ca_file=args.ca_file,
+        **_client_kwargs(args))
+
+    path = "/health" if args.command == "health" else "/v1/jobs"
+    try:
+        if args.per_request_timeout_s is None:
+            result = (client.health() if args.command == "health"
+                      else client.jobs())
+        else:
+            result = client.request("GET", path,
+                                    timeout_s=args.per_request_timeout_s)
+    except ClientTimeoutError:
+        _emit_json(sys.stderr, {"error": {"code": "timeout"},
+                                "guidance": ""})
+        return 1
+    except DockerCtlClientError as exc:
+        _emit_json(sys.stderr,
+                   {"error": {"code": getattr(exc, "code", "client_error")},
+                    "guidance": ""})
+        return 1
+
+    if result.ok:
+        _emit_json(sys.stdout,
+                   {"status": result.status, "body": result.body})
+        return 0
+    _emit_json(sys.stderr,
+               {"status": result.status, "error": result.error,
+                "guidance": result.guidance, "degraded": result.degraded})
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
