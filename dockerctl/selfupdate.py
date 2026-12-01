@@ -32,6 +32,13 @@ compose up calls are answered (0,'','') WITHOUT consuming a canned slot; the
 ps -q lookup consumes the next slot (its canned stdout names the inspected
 container); plain docker calls (tag/pull/inspect) consume slots in order.
 Runners WITHOUT canned results are always delegated directly.
+
+Wiring status (P3 review major 4, documented deviation): SelfUpdateDriver
+ships as an unwired library in P3. The daemon deploy path is /v1/compose
+(up-with-image, confirm-gated, compose-layer image validation); the full
+SS8.6 retag/digest/state/health protocol in this module is exercised by
+tests only. Wiring it behind a daemon route is deferred to P4 pending plan
+sign-off — this note is the deviation record required by the review.
 """
 
 import datetime
