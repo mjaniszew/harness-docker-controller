@@ -403,6 +403,7 @@ class Daemon:
             exec_start_per_min=int(getattr(cfg.limits, "exec_start_per_min", 30)),
             concurrent_execs=int(getattr(cfg.limits, "concurrent_execs", 4)),
             control_ops_per_min=int(getattr(cfg.limits, "control_ops_per_min", 60)),
+            compose_ops_per_min=int(getattr(cfg.limits, "compose_ops_per_min", 2)),
         )
         self._registry = JobRegistry()
         argv_rules = getattr(cfg, "argv_rules", None)

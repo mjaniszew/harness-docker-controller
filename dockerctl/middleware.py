@@ -34,14 +34,17 @@ class RateLimiter:
     WINDOW_S = 60.0
 
     def __init__(self, exec_start_per_min=30, concurrent_execs=4,
-                 control_ops_per_min=60, clock=time.monotonic):
+                 control_ops_per_min=60, compose_ops_per_min=2,
+                 clock=time.monotonic):
         self._exec_per_min = int(exec_start_per_min)
         self._concurrent_execs = int(concurrent_execs)
         self._control_per_min = int(control_ops_per_min)
+        self._compose_per_min = int(compose_ops_per_min)
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
         self._starts = {}      # identity -> [window_start, count]
         self._control = {}     # identity -> [window_start, count]
+        self._compose = {}     # identity -> [window_start, count]
         self._concurrency = {} # identity -> held slot count
 
     def _hit_bucket(self, table, identity, cap):
@@ -61,6 +64,9 @@ class RateLimiter:
 
     def acquire_control(self, identity):
         self._hit_bucket(self._control, identity, self._control_per_min)
+
+    def acquire_compose(self, identity):
+        self._hit_bucket(self._compose, identity, self._compose_per_min)
 
     def acquire_concurrency(self, identity):
         with self._lock:

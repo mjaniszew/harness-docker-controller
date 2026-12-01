@@ -8,6 +8,7 @@ shape. The compose EXECUTION funnels through the single Executor seam
 """
 
 import json
+import math
 import os
 import time
 import uuid
@@ -27,7 +28,7 @@ from .compose_scope import (
     validate_image_ref,
 )
 from .gate import TOKEN_TTL_S, IntentStore
-from .middleware import Response
+from .middleware import RateLimited, Response
 from .api import ApiError
 
 _COMPOSE_ENV = "DOCKERCTL_COMPOSE_STATE"
@@ -262,6 +263,21 @@ class ApiComposeConfirm:
                          pinned_dir, body, has_image):
         """The compose job: argv built ONLY from module-level pins; recorded
         through the single Executor seam and streamed via the job pipeline."""
+        # MAJOR 7 fix: compose_ops_per_min enforcement. This hook fires at
+        # the top of _compose_execute — i.e. AFTER the single-use token
+        # consumption in _compose — so the confirm-gate invariant (the 2nd
+        # compose POST of a token flow -> confirm_expired, never a pre-gate
+        # 429) stays intact; every token flow counts exactly one bucket hit.
+        if self._limiter is not None:
+            try:
+                self._limiter.acquire_compose(identity)
+            except RateLimited as rl:
+                raise ApiError(
+                    429,
+                    "rate_limited",
+                    "compose rate limit exceeded",
+                    fields={"retry_after_s": int(math.ceil(float(rl.retry_after_s)))},
+                )
         pull = bool(body.get("pull"))
         timeout_raw = body.get("timeout_s")
         timeout_s = 120.0
