@@ -27,6 +27,7 @@
 # the fixture ini) so the burst never poisons the primary identity's bucket.
 
 import json
+import pathlib
 import threading
 import time
 
@@ -219,3 +220,124 @@ def test_zzz_exec_start_bucket(fake_daemon, contract_env):
     assert body["error"]["code"] == "rate_limited"
     retry = body["error"]["fields"].get("retry_after_s")
     assert isinstance(retry, (int, float)) and retry > 0
+
+
+# ---- P2 fix round (fix-spec items 1 + 2, WP1 RED additions) ----
+#
+# Binding contracts pinned here (WP2 implements):
+#   - Item 1 (row 41 pinning guard): the API layer pins network = operable[0]
+#     and IGNORES a smuggled "network" body key; the audit run row carries
+#     `networks` (the created container's attached networks, pinned §8.9) and
+#     `target`; and dockerctl.dockerctl exposes the module-level accessor
+#     _fake_net_create_records() (read-only copy; entries = create argv lists
+#     starting with "create", carrying --network and its value).
+#   - Item 2 (row 31): GET /v1/logs?...&follow=true streams JSONL: canned
+#     lines first as {"event":"chunk","data":"<line>"} lines (keys exactly
+#     {event, data}), then — at the fixture follow deadline (2 s) — the last
+#     line is byte-exact {"event":"end","reason":"timeout"}. Without the
+#     follow param the response is UNCHANGED (row 30 keeps byte-for-byte
+#     shape).
+#
+# The `test_row41_*` INVERSION lives here (contract side): the daemon-side
+# create NEVER carries host/bridge/default.
+
+
+def post_run_smuggled_network(fake_daemon, contract_env, image, argv, network):
+    # POST /v1/run with a SMUGGLED "network" body key: the API must ignore
+    # it (pinning lives at the API layer, operable[0]).
+    body = {"image": image, "argv": argv, "network": network}
+    return fake_daemon.client.request(
+        "POST",
+        "/v1/run",
+        token=contract_env.token,
+        override_ip=MEMBER_IP,
+        body=json.dumps(body),
+    )
+
+
+def test_row41_run_network_pinned_from_operable(fake_daemon, contract_env):
+    # Row 41 (BLOCKER): smuggled "network" body keys (host AND bridge) must
+    # be ignored; the create pinning is operable[0] == "testnet" (the fixture
+    # operable list is exactly ["testnet"]). Asserted on the daemon-side
+    # audit record + the FakeNetRunner create-argv surface.
+    fake_daemon.ensure_started()
+    from dockerctl import dockerctl as dctl_mod
+
+    audit_path = pathlib.Path(contract_env.state_dir) / "audit" / "audit.jsonl"
+    try:
+        prev_records = list(dctl_mod._fake_net_create_records())
+    except AttributeError:
+        prev_records = []  # RED state: the WP2 accessor does not exist yet
+
+    st, body = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], "host")
+    assert st == 202, (st, body)
+    assert set(body) == {"container_id", "job_id"}, body
+    st, body2 = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], "bridge")
+    assert st == 202, (st, body2)
+    assert set(body2) == {"container_id", "job_id"}, body2
+
+    # Daemon-side audit 'request' rows (outcome ok) run rows carry
+    # networks (pinned §8.9) + target; the smuggled key must not leak.
+    rows = [
+        json.loads(ln)
+        for ln in audit_path.read_text().splitlines()
+        if ln.strip()
+    ]
+    run_rows = [
+        r
+        for r in rows
+        if r.get("endpoint") == "/v1/run"
+        and r.get("method") == "POST"
+        and r.get("outcome") == "ok"
+        and r.get("target") == IMG
+    ]
+    assert len(run_rows) >= 2, run_rows[-2:]
+    latest = run_rows[-1]
+    assert latest["networks"] == ["testnet"], latest
+    assert latest["target"] == IMG, latest
+
+    # FakeNetRunner create-argv surface (module-level read-only accessor):
+    new_records = [r for r in dctl_mod._fake_net_create_records() if r not in prev_records]
+    assert len(new_records) >= 2, new_records
+    for argv in new_records:
+        assert argv[:1] == ["create"], argv
+        assert "--network" in argv, argv
+        value = argv[argv.index("--network") + 1]
+        assert value == "testnet", argv
+        assert value not in {"host", "bridge", "default"}, argv
+
+
+def test_row31_logs_follow_bounded_deadline(fake_daemon, contract_env):
+    # Row 31 (BLOCKER): follow mode streams JSONL with a bounded deadline:
+    # the 3 canned log lines as chunk lines first, then the pinned terminal
+    # marker byte-exact as the LAST line when the deadline (fixture 2 s)
+    # expires.
+    fake_daemon.ensure_started()
+    st, body = fake_daemon.client.request(
+        "GET",
+        "/v1/logs?container=bob-the-agent&follow=true",
+        token=contract_env.token,
+        override_ip=MEMBER_IP,
+    )
+    assert st == 200, (st, body)
+    assert isinstance(body, str), "follow body must be JSONL text: %r" % (type(body),)
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    assert lines, "empty follow body"
+    assert lines[-1] == '{"event":"end","reason":"timeout"}', lines[-1]
+
+    chunk_lines = [ln for ln in lines if ln != lines[-1]]
+    parsed = [json.loads(ln) for ln in chunk_lines]
+    assert parsed, "expected chunk lines"
+    chunk_events = [e for e in parsed]
+    for e in chunk_events:
+        assert set(e) == {"event", "data"}, e
+        assert e["event"] == "chunk"
+        assert isinstance(e["data"], str)
+    # The chunk sequence carries the canned lines in order (>= 1 chunk).
+    datas = [e["data"] for e in chunk_events if e.get("event") == "chunk"]
+    canned = ["log-line-1", "log-line-2", "log-line-3"]
+    assert len(datas) == len(canned), datas
+    idx = 0
+    for item in canned:
+        assert datas[idx] == item, datas
+        idx += 1

@@ -106,6 +106,11 @@ class DaemonRunner:
         env = dict(os.environ)
         env["DOCKERCTL_FAKE_NET"] = "1"
         env["DOCKERCTL_FAKE_NET_STATE"] = self.spec.net_state
+        # Item 3 (contract-mode seam): the daemon wraps its supervisor
+        # factory so every invocation appends one probe row to
+        # <state_dir>/sup_probe.jsonl; the zero-spawn-on-deny test counts
+        # those rows. No-op until WP2 wires the wrapper in Daemon.__init__.
+        env["DOCKERCTL_CONTRACT_SUP_PROBE"] = "1"
         log_path = pathlib.Path(self.spec.state_dir) / "daemon.out"
         proc, outf = spawn_daemon(REPO_ROOT, self.spec.ini, env, log_path)
         try:

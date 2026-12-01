@@ -22,6 +22,8 @@
 #   ["sleep", "N"]  -> stays running N seconds (cancellable)
 
 import json
+import pathlib
+import time
 
 import pytest
 
@@ -316,3 +318,233 @@ def test_row23_exec_status_enum_and_shape(fake_daemon, contract_env):
     assert st == 200
     assert set(cancelled) == expected_keys
     assert cancelled["state"] == "cancelled"
+
+
+# ---- P2 fix round (fix-spec items 2/3/5/7 + M7, WP1 RED additions) ----
+#
+# Binding contracts pinned here (WP2 implements):
+#   - Item 3 (zero spawn on deny): with env DOCKERCTL_CONTRACT_SUP_PROBE=1
+#     the contract daemon wraps its supervisor factory so EVERY invocation
+#     appends one probe row {"ts": iso, "argv": [...], "job_id": ...} to
+#     <state_dir>/sup_probe.jsonl BEFORE constructing the real supervisor
+#     (record-even-if-construction-fails); every denial stage must leave the
+#     probe line count unchanged, and the sanity 202 exec must add exactly 1.
+#   - Item 7.1 (handle-None precedence): a handle-less job (run-kind rows
+#     carry NO JobHandle) stream request must answer 200 — never a 500 from
+#     the ring lookup; the last line carries an int exit_code.
+#   - Item 7.2 (fabricated terminal): when the stream loop exits via the
+#     deadline with the job NOT terminal, the last line is byte-exact
+#     {"event":"end","reason":"timeout"} — no fabricated exit_code -1.
+#   - M7 (row 20 tighten): resume from a MID-OFFSET replays only the suffix.
+#   - Row 7/410 (buffer_lost tighten): a below-frontier resume through the
+#     real dispatcher -> 410 {"error":{"code":"buffer_lost",fields:
+#     {"frontier": int}}}.
+
+
+def test_zero_spawn_on_deny_all_stages(fake_daemon, contract_env):
+    # Item 3: every exec denial stage (row 15/16/40) spawns NOTHING: the
+    # supervisor probe line count must be unchanged across every denied
+    # request, then +1 for the one accepted sanity exec.
+    fake_daemon.ensure_started()
+    probe_path = pathlib.Path(contract_env.state_dir) / "sup_probe.jsonl"
+
+    def probe_count():
+        try:
+            with open(probe_path, "r", encoding="utf-8") as fh:
+                return sum(1 for _ in fh)
+        except FileNotFoundError:
+            return 0
+
+    n0 = probe_count()
+
+    st, body = post_exec(fake_daemon, contract_env, "bad name!", ["ls"])
+    assert st == 400 and body["error"]["code"] == "invalid_container", body
+    assert probe_count() == n0
+
+    st, body = post_exec(fake_daemon, contract_env, "unknown-svc", ["ls"])
+    assert st == 403 and body["error"]["code"] == "scope_denied", body
+    assert probe_count() == n0
+
+    st, body = post_exec(fake_daemon, contract_env, "onlynet-b", ["ls"])
+    assert st == 403 and body["error"]["code"] == "scope_denied", body
+    assert probe_count() == n0
+
+    st, body = post_exec(fake_daemon, contract_env, "ghost-svc", ["ls"])
+    assert st == 404 and body["error"]["code"] == "container_not_found", body
+    assert probe_count() == n0
+
+    st, body = post_exec(
+        fake_daemon, contract_env, "bob-the-agent", ["disallowed-arg", "x"]
+    )
+    assert st == 400 and body["error"]["code"] == "argv_not_allowed", body
+    assert probe_count() == n0
+
+    # Sanity: one accepted exec -> exactly one probe row (the factory ran).
+    st, body = post_exec(fake_daemon, contract_env, "bob-the-agent", ["true"])
+    assert st == 202, body
+    time.sleep(0.2)
+    assert probe_count() == n0 + 1, (probe_count(), n0)
+
+    # Cleanup: DELETE the sanity job.
+    st, del_body = fake_daemon.client.request(
+        "DELETE",
+        "/v1/exec/%s" % body["job_id"],
+        token=contract_env.token,
+        override_ip=MEMBER_IP,
+    )
+    assert st == 200, del_body
+
+
+def test_stream_handleless_job_no_500(fake_daemon, contract_env):
+    # Item 7.1: run-kind jobs live in the same registry but carry NO
+    # JobHandle in the Api's _handles map — stream requests must hit the
+    # handle-None paths and answer 200 with a real terminal event (int
+    # exit_code), NEVER a 500 AttributeError.
+    #
+    # DEVIATION NOTE (reported to the orchestrator): the spec's concrete
+    # flow (plain stream GET, no resume params) already answers 200 today —
+    # the rings tuple at api.py:480-483 degrades to (None, None), so no
+    # crash happens without resume params. The crash item 7.1 fixes lives
+    # in the EXPLICIT-CURSOR guard at api.py:455 (`handle.ring_out if name
+    # == "stdout" else ... if handle else None` evaluates handle.ring_out
+    # on None -> AttributeError -> 500), which only runs when
+    # resume_from_stdout is passed. So this test pins BOTH: the plain flow
+    # AND a resume_from_stdout=0 request against the same handle-less
+    # run-kind job (the "explicit-cursor guard evaluates to None for BOTH
+    # names when handle is None" clause of item 7.1).
+    fake_daemon.ensure_started()
+    st, body = post_run_runjob(fake_daemon, contract_env)
+    assert st == 202, body
+    job_id = body["job_id"]
+
+    st, sbody = get_stream(fake_daemon, contract_env, job_id)
+    assert st == 200, (st, sbody)
+    events = stream_events(sbody)
+    assert events, "empty stream body"
+    terminal = events[-1]
+    assert isinstance(terminal.get("exit_code"), int), terminal
+
+    st, sbody2 = get_stream(
+        fake_daemon, contract_env, job_id, query="?resume_from_stdout=0"
+    )
+    assert st == 200, (st, sbody2)
+    events2 = stream_events(sbody2)
+    assert events2, "empty stream body"
+    terminal2 = events2[-1]
+    assert isinstance(terminal2.get("exit_code"), int), terminal2
+
+
+def post_run_runjob(fake_daemon, contract_env):
+    # POST /v1/run -> 202 {"container_id", "job_id"} (exact key set).
+    return fake_daemon.client.request(
+        "POST",
+        "/v1/run",
+        token=contract_env.token,
+        override_ip=MEMBER_IP,
+        body=json.dumps({"image": "bob-the-agent:1.0.4", "argv": ["true"]}),
+    )
+
+
+def test_stream_deadline_emits_timeout_marker(fake_daemon, contract_env):
+    # Item 7.2: a stream request against a STILL-RUNNING job must end at the
+    # follow deadline (fixture follow_timeout_s=2) with the pinned marker as
+    # the LAST line and NO fabricated terminal event.
+    fake_daemon.ensure_started()
+    st, body = post_exec(
+        fake_daemon, contract_env, "bob-the-agent", ["sleep", "45"], timeout_s=60
+    )
+    assert st == 202, body
+    job_id = body["job_id"]
+    try:
+        st, sbody = get_stream(fake_daemon, contract_env, job_id)
+        assert st == 200, (st, sbody)
+        assert isinstance(sbody, str), "stream body must be JSONL text"
+        lines = [ln.strip() for ln in sbody.splitlines() if ln.strip()]
+        assert lines, "empty stream body"
+        assert lines[-1] == '{"event":"end","reason":"timeout"}', lines[-1]
+        events = [json.loads(ln) for ln in lines]
+        assert events[-1] == {"event": "end", "reason": "timeout"}
+        assert set(events[-1]) == {"event", "reason"}
+    finally:
+        st, del_body = fake_daemon.client.request(
+            "DELETE",
+            "/v1/exec/%s" % job_id,
+            token=contract_env.token,
+            override_ip=MEMBER_IP,
+        )
+        assert st == 200, del_body
+
+
+def test_row20_resume_mid_offset(fake_daemon, contract_env):
+    # M7: the shim echoes "x" * 8192 -> 2+ chunks at the 4096-byte pump
+    # granularity; the second chunk's byte_offset captured from the first
+    # stream is the resume point; the replay carries ONLY the suffix (no
+    # byte_offset below it, tail present) plus the real terminal event.
+    fake_daemon.ensure_started()
+    _st, body = post_exec(
+        fake_daemon, contract_env, "bob-the-agent", ["echo", "x" * 8192], timeout_s=30
+    )
+    assert _st == 202, body
+    job_id = body["job_id"]
+
+    st, sbody = get_stream(fake_daemon, contract_env, job_id)
+    assert st == 200
+    first = stream_events(sbody)
+    stdout_chunks = [e for e in first if e.get("stream") == "stdout"]
+    assert len(stdout_chunks) >= 2, [e.get("byte_offset") for e in stdout_chunks]
+    second_offset = stdout_chunks[1]["byte_offset"]
+    full_text = "".join(e["data"] for e in stdout_chunks)
+
+    st, rbody = get_stream(
+        fake_daemon, contract_env, job_id, query="?resume_from_stdout=%d" % second_offset
+    )
+    assert st == 200
+    replay = stream_events(rbody)
+    replay_chunks = [e for e in replay if e.get("stream") == "stdout"]
+    assert replay_chunks, "no replayed chunks"
+    offsets = [e["byte_offset"] for e in replay_chunks]
+    assert min(offsets) == second_offset, offsets
+    assert all(o >= second_offset for o in offsets), offsets
+    replay_text = "".join(e["data"] for e in replay_chunks)
+    assert replay_text == full_text[second_offset:], (
+        len(replay_text),
+        len(full_text) - second_offset,
+    )
+    terminal = replay[-1]
+    assert set(terminal) == {"exit_code", "duration_ms"}
+
+
+def test_row_buffer_lost_410_contract(fake_daemon, contract_env):
+    # Row 7/410 (contract surface): a resume request below the eviction
+    # frontier through the real dispatcher answers 410 with the pinned
+    # buffer_lost error shape (fields.frontier).
+    fake_daemon.ensure_started()
+    big = "X" * (6 * 1024 * 1024)  # > the fixture 5 MiB per-stream ring cap
+    _st, body = post_exec(
+        fake_daemon, contract_env, "bob-the-agent", ["echo", big], timeout_s=30
+    )
+    assert _st == 202, body
+    job_id = body["job_id"]
+
+    deadline = time.monotonic() + 5.0
+    stat = None
+    while time.monotonic() < deadline:
+        st, stat = fake_daemon.client.request(
+            "GET",
+            "/v1/exec/%s" % job_id,
+            token=contract_env.token,
+            override_ip=MEMBER_IP,
+        )
+        if st == 200 and isinstance(stat, dict) and stat.get("state") == "exited":
+            break
+        time.sleep(0.05)
+    assert isinstance(stat, dict) and stat.get("state") == "exited", stat
+
+    st, body410 = get_stream(
+        fake_daemon, contract_env, job_id, query="?resume_from_stdout=0"
+    )
+    assert st == 410, (st, body410)
+    assert_error_shape(body410)
+    assert body410["error"]["code"] == "buffer_lost"
+    frontier = body410["error"]["fields"].get("frontier")
+    assert isinstance(frontier, int) and frontier > 0, body410

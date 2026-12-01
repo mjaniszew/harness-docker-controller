@@ -96,7 +96,11 @@ def contract_env(contract_certs):
         "total_buffered_bytes = 33554432\n"
         "logs_tail_default = 200\n"
         "logs_tail_max = 1000\n"
-        "follow_timeout_s = 60\n"
+        # Item 2a (binding): 60 -> 2. The stream/logs terminal paths are
+        # deadline-independent; 2 s only shortens the worst-case wait for
+        # still-running jobs (rows 18-21/row 31 follow test stay green,
+        # faster).
+        "follow_timeout_s = 2\n"
         "\n"
         "[containers]\n"
         "bob-the-agent = ^bob-the-agent$\n"
@@ -123,7 +127,13 @@ def contract_env(contract_certs):
                             "172.18.0.7": {"id": "ctr-only-b", "name": "onlynet-b"}
                         },
                     },
-                }
+                },
+                # Item 2b (binding): canned logs consumed by FakeNetRunner's
+                # `logs` branch — row 30 shape tests and the row-31 follow
+                # test pin this exact content.
+                "logs": {
+                    "bob-the-agent": ["log-line-1", "log-line-2", "log-line-3"]
+                },
             }
         )
     )
