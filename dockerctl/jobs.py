@@ -122,6 +122,33 @@ class RingBuffer:
             return out
 
 
+class AdoptionSlots:
+    """Shared counter of anonymous slots held by adopted RUNNING containers.
+
+    Adoptees carry no client identity, so they occupy slots in this separate
+    thread-safe counter; the Api subtracts it from the global budget before
+    per-identity concurrency admission.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._count = 0
+
+    @property
+    def count(self):
+        with self._lock:
+            return self._count
+
+    def take(self):
+        with self._lock:
+            self._count += 1
+
+    def release(self):
+        with self._lock:
+            if self._count > 0:
+                self._count -= 1
+
+
 class JobRegistry:
     """Thread-safe job_id -> record map."""
 
@@ -139,6 +166,12 @@ class JobRegistry:
             rec = self._records.get(str(job_id))
             if rec is None:
                 return None
+            # terminal_at stamping (item 8.2): every update that flips a
+            # record into a terminal state also records WHEN it flipped
+            # (never overwritten once set; never pruned without it).
+            if fields.get("state") in TERMINAL_STATES:
+                if "terminal_at" not in fields and not rec.get("terminal_at"):
+                    fields["terminal_at"] = _utc_ts()
             rec.update(fields)
             return dict(rec)
 
@@ -159,6 +192,35 @@ class JobRegistry:
     def all_records(self):
         with self._lock:
             return [dict(rec) for rec in self._records.values()]
+
+    def prune_terminal(self, older_than_s):
+        """Remove terminal records whose terminal_at is older than the window.
+
+        Conservative: records WITHOUT a recorded terminal_at (reconciled /
+        foreign rows) are NEVER pruned. Returns the removed-record count.
+        """
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+            seconds=float(older_than_s)
+        )
+        removed = 0
+        with self._lock:
+            for job_id in list(self._records):
+                rec = self._records[job_id]
+                if rec.get("state") not in TERMINAL_STATES:
+                    continue
+                raw = rec.get("terminal_at")
+                if not raw:
+                    continue
+                try:
+                    flipped = datetime.datetime.fromisoformat(str(raw))
+                except ValueError:
+                    continue
+                if flipped.tzinfo is None:
+                    flipped = flipped.replace(tzinfo=datetime.timezone.utc)
+                if flipped < cutoff:
+                    del self._records[job_id]
+                    removed += 1
+        return removed
 
 
 class JobHandle:
@@ -323,7 +385,16 @@ class JobSupervisor:
 
 
 class Reconciler:
-    """Boots from docker ps: adopt labeled job containers, reap leftovers."""
+    """Boots from docker ps: adopt labeled job containers, reap leftovers.
+
+    Reap requires BOTH an owned name prefix (dockerctl-run- / dockerctl-job-)
+    AND the owner label (ps-filtered) before rm -f; labeled containers with
+    foreign names (label squats) are left alone and counted as skipped.
+    Adoption keys on the dockerctl.job_id label + an owned name prefix; a
+    RUNNING adoptee takes one anonymous AdoptionSlots slot.
+
+    reconcile() returns (adopted, reaped, skipped).
+    """
 
     PS_ARGV = [
         "ps",
@@ -333,9 +404,16 @@ class Reconciler:
         "{{json .}}",
     ]
 
-    def __init__(self, runner, registry):
+    def __init__(self, runner, registry, adoption_slots=None):
         self._runner = runner
         self._registry = registry
+        self._adoption_slots = adoption_slots
+
+    @staticmethod
+    def _norm(res):
+        if len(res) == 2:
+            return (res[0], res[1], "")
+        return (res[0], res[1], res[2])
 
     def _parse_labels(self, raw):
         labels = {}
@@ -356,7 +434,8 @@ class Reconciler:
     def _inspect(self, target):
         if self._runner is None:
             raise RuntimeError("no runner for inspect")
-        rc, stdout = self._runner(["inspect", target])
+        res = self._runner(["inspect", target])
+        rc, stdout, stderr = self._norm(tuple(res))
         if rc != 0:
             return None
         try:
@@ -365,23 +444,72 @@ class Reconciler:
         except (TypeError, ValueError, KeyError, IndexError):
             return None
 
+    def _adopt(self, job_id, name, cid, payload):
+        status = str(((payload or {}).get("State") or {}).get("Status") or "running")
+        state = RUNNING if status == "running" else EXITED
+        self._registry.register(
+            {
+                "job_id": job_id,
+                "kind": "exec" if name.startswith(_JOB_PREFIX) else "run",
+                "state": state,
+                "target": name or cid,
+                "created_at": _utc_ts(),
+                "identity": None,
+                "reconciled": True,
+                "exit_code": ((payload or {}).get("State") or {}).get("ExitCode"),
+                "duration_ms": None,
+                "bytes_out": 0,
+                "bytes_err": 0,
+                "buffers_lost": False,
+            }
+        )
+        if state == RUNNING and self._adoption_slots is not None:
+            self._adoption_slots.take()
+        return 1
+
+    def _reap(self, cid, name):
+        if self._runner is not None:
+            try:
+                self._runner(["rm", "-f", cid])
+            except Exception:
+                return 0
+        self._registry.register(
+            {
+                "job_id": cid,
+                "kind": "run",
+                "state": REAPED,
+                "target": name or cid,
+                "created_at": _utc_ts(),
+                "identity": None,
+                "reconciled": True,
+                "exit_code": None,
+                "duration_ms": None,
+                "bytes_out": 0,
+                "bytes_err": 0,
+                "buffers_lost": False,
+            }
+        )
+        return 1
+
     def reconcile(self):
         adopted = 0
         reaped = 0
+        skipped = 0
         if self._runner is None:
-            return (adopted, reaped)
+            return (adopted, reaped, skipped)
         try:
-            rc, stdout = self._runner(self.PS_ARGV)
+            res = self._runner(self.PS_ARGV)
         except Exception:
-            return (adopted, reaped)
+            return (adopted, reaped, skipped)
+        rc, stdout, stderr = self._norm(tuple(res))
         if rc != 0:
-            return (adopted, reaped)
+            return (adopted, reaped, skipped)
         try:
             rows = json.loads(stdout)
         except (TypeError, ValueError):
-            return (adopted, reaped)
+            return (adopted, reaped, skipped)
         if not isinstance(rows, list):
-            return (adopted, reaped)
+            return (adopted, reaped, skipped)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -391,13 +519,16 @@ class Reconciler:
             name = self._container_name(row)
             labels = self._parse_labels(row.get("Labels"))
             job_id = labels.get("dockerctl.job_id")
-            if name.startswith(_JOB_PREFIX) and job_id:
+            owned_name = name.startswith(_JOB_PREFIX) or name.startswith(_RUN_PREFIX)
+            if owned_name and job_id:
+                # adoptable: job_id label + BOTH owned name prefixes; the
+                # owner label is guaranteed by the ps filter
                 payload = self._inspect(cid)
                 if payload is None:
                     self._registry.register(
                         {
                             "job_id": job_id,
-                            "kind": "run",
+                            "kind": "exec" if name.startswith(_JOB_PREFIX) else "run",
                             "state": LOST,
                             "target": name or cid,
                             "created_at": _utc_ts(),
@@ -412,46 +543,13 @@ class Reconciler:
                     )
                     adopted += 1
                     continue
-                status = str((payload.get("State") or {}).get("Status") or "running")
-                state = RUNNING if status == "running" else EXITED
-                self._registry.register(
-                    {
-                        "job_id": job_id,
-                        "kind": "run",
-                        "state": state,
-                        "target": name or cid,
-                        "created_at": _utc_ts(),
-                        "identity": None,
-                        "reconciled": True,
-                        "exit_code": (payload.get("State") or {}).get("ExitCode"),
-                        "duration_ms": None,
-                        "bytes_out": 0,
-                        "bytes_err": 0,
-                        "buffers_lost": False,
-                    }
-                )
-                adopted += 1
+                adopted += self._adopt(job_id, name, cid, payload)
+            elif owned_name:
+                # orphan of OUR OWN naming (owned prefix + owner label, no
+                # job_id label) -> reaped via rm -f through the seam
+                reaped += self._reap(cid, name)
             else:
-                if self._runner is not None:
-                    try:
-                        self._runner(["rm", "-f", cid])
-                    except Exception:
-                        continue
-                self._registry.register(
-                    {
-                        "job_id": cid,
-                        "kind": "run",
-                        "state": REAPED,
-                        "target": name or cid,
-                        "created_at": _utc_ts(),
-                        "identity": None,
-                        "reconciled": True,
-                        "exit_code": None,
-                        "duration_ms": None,
-                        "bytes_out": 0,
-                        "bytes_err": 0,
-                        "buffers_lost": False,
-                    }
-                )
-                reaped += 1
-        return (adopted, reaped)
+                # label squat (foreign name, owner label may-or-may-not +
+                # job_id label): never adopted, never reaped — left alone
+                skipped += 1
+        return (adopted, reaped, skipped)

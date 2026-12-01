@@ -16,7 +16,14 @@ def _default_runner(argv):
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise NetworkInspectFailed("docker CLI execution failed: %r" % (exc,)) from exc
-    return proc.returncode, proc.stdout
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _normalize_runner_result(res):
+    """Accept 2-tuple (legacy stubs) or 3-tuple (rc, stdout, stderr) runners."""
+    if len(res) == 2:
+        return (res[0], res[1], "")
+    return (res[0], res[1], res[2])
 
 
 class NetworkScope:
@@ -37,10 +44,16 @@ class NetworkScope:
         return self._runner(argv)
 
     def _inspect_payload(self, argv, what):
-        rc, stdout = self._run(argv)
+        res = self._run(argv)
+        rc, stdout, stderr = _normalize_runner_result(tuple(res))
         if rc != 0:
+            # typed-error matching over BOTH streams: "no such object" in
+            # stdout OR stderr identifies the engine-absent case (the API
+            # gate maps it to 404 container_not_found); anything else stays
+            # a generic inspect failure (503 network_inspect_failed).
             raise NetworkInspectFailed(
-                "%s failed: rc=%s out=%r" % (what, rc, str(stdout)[:200])
+                "%s failed: rc=%s out=%r err=%r"
+                % (what, rc, str(stdout)[:200], str(stderr)[:200])
             )
         try:
             payload = json.loads(stdout)

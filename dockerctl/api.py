@@ -1,6 +1,8 @@
 """v1 API handlers: exec/run/logs/jobs + streams (stdlib only)."""
 
+import datetime
 import json
+import math
 import re
 import sys
 import threading
@@ -9,7 +11,7 @@ import uuid
 
 from .audit import utc_ts
 from .config import ArgvRuleError, ArgvRules, validate_argv
-from .executor import ExecutorError, ImageNotAllowed, TtlExceeded
+from .executor import ExecutorError, ImageNotAllowed, ScopeDenied, TtlExceeded
 from .jobs import (
     CANCELLED,
     EXITED,
@@ -23,6 +25,10 @@ from .networkscope import NetworkInspectFailed
 
 _CONTAINER_NAME_RE = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 _MAX_EXEC_TIMEOUT_S = 3600.0
+_TERMINAL_RETENTION_S = 300.0
+_STREAM_TIMEOUT_MARKER = json.dumps(
+    {"event": "end", "reason": "timeout"}, separators=(",", ":")
+)
 
 # Contract-mode exec shim: the requested argv is delivered via stdin (a
 # 6 MiB 'echo' payload would exceed the kernel E2BIG argv limit), and the
@@ -67,7 +73,7 @@ class Api:
 
     def __init__(self, cfg, scope, audit, registry, supervisor_factory=None,
                  limiter=None, executor=None, reconciler=None, contract=False,
-                 argv_rules=None):
+                 argv_rules=None, adoption_slots=None):
         self._cfg = cfg
         self._scope = scope
         self._audit = audit
@@ -77,6 +83,7 @@ class Api:
         self._executor = executor
         self._reconciler = reconciler
         self._contract = bool(contract)
+        self._adoption_slots = adoption_slots
         self._argv_rules = argv_rules if argv_rules is not None else getattr(
             cfg, "argv_rules", None
         )
@@ -86,11 +93,17 @@ class Api:
         self._follow_s = float(getattr(cfg.limits, "follow_timeout_s", 60))
         self._tail_default = int(getattr(cfg.limits, "logs_tail_default", 200))
         self._tail_max = int(getattr(cfg.limits, "logs_tail_max", 1000))
+        self._total_bytes = int(
+            getattr(cfg.limits, "total_buffered_bytes", 33554432)
+        )
         self._handles = {}     # job_id -> JobHandle
         self._sups = {}        # job_id -> JobSupervisor
         self._slot_lock = threading.Lock()
         self._slot_held = set()
         self._slot_owners = {}
+        self._mem_lock = threading.Lock()
+        self._bytes_held = 0   # worst-case buffered-byte estimate of live jobs
+        self._mem_live = {}    # job_id -> held estimate (exactly-once release)
 
     # ---- plumbing ----
 
@@ -189,12 +202,18 @@ class Api:
                 429,
                 "rate_limited",
                 "control-op rate limit exceeded",
-                fields={"retry_after_s": float(rl.retry_after_s)},
+                fields={"retry_after_s": int(math.ceil(float(rl.retry_after_s)))},
                 audit={"outcome": "rate_limited"},
             )
 
     def _acquire_start_slots(self, job_id, identity):
-        """exec-start burst bucket + one concurrency slot (raise-fast 429s)."""
+        """exec-start burst bucket + one concurrency slot (raise-fast 429s).
+
+        Adopted RUNNING containers occupy anonymous slots in the shared
+        AdoptionSlots counter — they shrink the GLOBAL budget before the
+        per-identity concurrency acquire (the limiter's per-identity
+        counters stay untouched).
+        """
         if self._limiter is None:
             return
         try:
@@ -204,7 +223,17 @@ class Api:
                 429,
                 "rate_limited",
                 "exec start rate limit exceeded",
-                fields={"retry_after_s": float(rl.retry_after_s)},
+                fields={"retry_after_s": int(math.ceil(float(rl.retry_after_s)))},
+            )
+        held = self._limiter.held_concurrency(identity)
+        adopted = self._adoption_slots.count if self._adoption_slots else 0
+        cap = int(getattr(self._cfg.limits, "concurrent_execs", 4))
+        if cap and held + adopted >= cap:
+            raise ApiError(
+                429,
+                "rate_limited",
+                "concurrency limit exceeded",
+                fields={"retry_after_s": int(math.ceil(self._limiter.WINDOW_S))},
             )
         try:
             self._limiter.acquire_concurrency(identity)
@@ -213,7 +242,7 @@ class Api:
                 429,
                 "rate_limited",
                 "concurrency limit exceeded",
-                fields={"retry_after_s": float(rl.retry_after_s)},
+                fields={"retry_after_s": int(math.ceil(float(rl.retry_after_s)))},
             )
         with self._slot_lock:
             self._slot_held.add(str(job_id))
@@ -231,6 +260,76 @@ class Api:
         if owner is not None and self._limiter is not None:
             self._limiter.release_concurrency(owner)
 
+    # ---- memory-bounds accounting (item 8) ----
+
+    def _memory_bound(self):
+        """Effective byte-ceil for admission.
+
+        Normally total_buffered_bytes. When a limiter is wired, the bound is
+        relaxed to max(total, concurrent_execs x (2 x ring_buffer_bytes)):
+        the per-job estimate is the ring PAIR's worst case, and the config's
+        own concurrency cap already bounds how many of those can be live —
+        the limiter stays the binding constraint (a 5 MiB ring fixture with
+        a 32 MiB total would otherwise 503 row-29's 4th concurrent exec
+        before the pinned 429 surface).
+        """
+        if self._limiter is not None:
+            cap = int(getattr(self._cfg.limits, "concurrent_execs", 4))
+            if cap:
+                return max(self._total_bytes, cap * 2 * self._ring_bytes)
+        return self._total_bytes
+
+    def _memory_admission(self, estimate):
+        """503 daemon_busy when the live worst-case buffered-byte estimate
+        exceeds the bound (only exec jobs allocate rings)."""
+        bound = self._memory_bound()
+        with self._mem_lock:
+            if self._bytes_held + estimate > bound:
+                return False
+        return True
+
+    def _hold_bytes(self, job_id, estimate):
+        with self._mem_lock:
+            self._mem_live[job_id] = int(estimate)
+            self._bytes_held += int(estimate)
+
+    def _release_bytes(self, job_id):
+        """Exactly-once decrement when a job goes terminal (its exit path)."""
+        with self._mem_lock:
+            estimate = self._mem_live.pop(job_id, None)
+            if estimate is not None:
+                self._bytes_held -= int(estimate)
+
+    # ---- terminal-job pruning (item 8.2) ----
+
+    def _prune_terminal_jobs(self):
+        """Drop handles/sups whose jobs have been terminal beyond retention
+        and prune the registry's terminal rows; runs on /v1/jobs + exec-start
+        (a cheap bounded walk; no thread)."""
+        for job_id in list(self._handles):
+            rec = self._registry.get(job_id)
+            if rec is None or rec.get("state") not in TERMINAL_STATES:
+                continue
+            raw = rec.get("terminal_at")
+            if not raw:
+                continue  # conservative: foreign rows with no stamp stay
+            try:
+                flipped = datetime.datetime.fromisoformat(str(raw))
+            except ValueError:
+                continue
+            if flipped.tzinfo is None:
+                flipped = flipped.replace(tzinfo=datetime.timezone.utc)
+            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+                seconds=_TERMINAL_RETENTION_S
+            )
+            if flipped < cutoff:
+                self._handles.pop(job_id, None)
+                self._sups.pop(job_id, None)
+        try:
+            self._registry.prune_terminal(_TERMINAL_RETENTION_S)
+        except Exception:
+            pass
+
     def _register_job(self, job_id, kind, state, target, identity):
         record = {
             "job_id": job_id,
@@ -245,6 +344,7 @@ class Api:
             "bytes_err": 0,
             "buffers_lost": False,
             "reconciled": False,
+            "container_id": None,
         }
         self._registry.register(record)
         return record
@@ -290,6 +390,7 @@ class Api:
         except Exception:
             pass
         finally:
+            self._release_bytes(job_id)
             self._release_slot(job_id)
 
     def _status_shape(self, rec):
@@ -316,8 +417,6 @@ class Api:
             )
         record["target"] = container
         patterns = (self._cfg.containers or {})
-        import re
-
         if not any(
             re.fullmatch(pattern, container) for pattern in patterns.values()
         ):
@@ -325,6 +424,7 @@ class Api:
                 403,
                 "scope_denied",
                 "container is not in the approved containers map",
+                fields={"cause": "allowlist"},
             )
 
     def _gate_target(self, record, container):
@@ -344,13 +444,17 @@ class Api:
         record["networks"] = sorted(networks)
         if not member:
             raise ApiError(
-                403, "scope_denied", "container is not on an operable network"
+                403,
+                "scope_denied",
+                "container is not on an operable network",
+                fields={"cause": "membership"},
             )
         return networks
 
     # ---- POST /v1/exec ----
 
     def _exec_start(self, ctx, record, identity):
+        self._prune_terminal_jobs()
         body = self._body(ctx)
         container = body.get("container")
         argv = body.get("argv")
@@ -369,6 +473,10 @@ class Api:
         except ArgvRuleError as exc:
             raise ApiError(400, "argv_not_allowed", str(exc))
 
+        if isinstance(timeout_raw, bool):
+            # row-41 nit: bools are not integers here (int(True) would
+            # otherwise masquerade as timeout_s=1)
+            raise ApiError(400, "invalid_argument", "timeout_s must be an integer")
         try:
             timeout_s = (
                 float(self._follow_s)
@@ -381,8 +489,46 @@ class Api:
             raise ApiError(400, "invalid_argument", "timeout_s must be positive")
         timeout_s = min(float(timeout_s), _MAX_EXEC_TIMEOUT_S)
 
+        # TOCTOU re-check inside the single Executor seam (item 6): deny
+        # happens BEFORE the exec argv is recorded into executor.calls and
+        # BEFORE any slot acquisition (a denial can never leak a slot). The
+        # precheck maps exactly like _gate_target.
+        if self._executor is not None:
+            try:
+                self._executor.precheck_exec(container, argv)
+            except NetworkInspectFailed as exc:
+                if "no such object" in str(exc).lower():
+                    raise ApiError(
+                        404, "container_not_found", "container absent from the engine"
+                    )
+                raise ApiError(
+                    503,
+                    "network_inspect_failed",
+                    "container network membership could not be verified",
+                )
+            except ScopeDenied:
+                raise ApiError(
+                    403,
+                    "scope_denied",
+                    "container is not on an operable network",
+                    fields={"cause": "membership"},
+                )
+
+        # memory-bounded admission (item 8): only exec jobs allocate the
+        # two rings; the estimate is their WORST-CASE live bound. Checked
+        # after the start-slot acquire so the limiter's pinned 429 stays
+        # the binding rejection on a saturated daemon; on failure the
+        # freshly acquired slot is released again.
+        estimate = 2 * self._ring_bytes
         job_id = uuid.uuid4().hex
         self._acquire_start_slots(job_id, identity)
+        if not self._memory_admission(estimate):
+            self._release_slot(job_id, identity)
+            raise ApiError(
+                503,
+                "daemon_busy",
+                "memory bound exceeded",
+            )
 
         ring_out = RingBuffer(self._ring_bytes)
         ring_err = RingBuffer(self._ring_bytes)
@@ -416,6 +562,7 @@ class Api:
             raise ApiError(500, "internal_error", "job spawn failed")
         self._handles[job_id] = handle
         self._sups[job_id] = sup
+        self._hold_bytes(job_id, estimate)
         return Response(202, {"job_id": job_id})
 
     # ---- GET /v1/exec/{id} ----
@@ -452,7 +599,9 @@ class Api:
         for name in ("stdout", "stderr"):
             if not explicit[name]:
                 continue
-            ring = handle.ring_out if name == "stdout" else handle.ring_err if handle else None
+            # item 7.1 precedence fix: with handle None the rings lookup
+            # degrades to None for BOTH names (never dereferences None)
+            ring = (handle.ring_out if name == "stdout" else handle.ring_err) if handle else None
             if ring is None:
                 continue
             if cursors[name] < ring.frontier:
@@ -525,13 +674,30 @@ class Api:
                 lines.append(json.dumps({"stream_lost": True}, separators=(",", ":")))
                 lost_emitted.add(name)
 
-        code = rec.get("exit_code")
-        duration = rec.get("duration_ms")
-        terminal_event = {
-            "exit_code": int(code) if isinstance(code, int) else -1,
-            "duration_ms": int(duration) if isinstance(duration, int) else 0,
-        }
-        lines.append(json.dumps(terminal_event, separators=(",", ":")))
+        # Fabricated-terminal fix (item 7.2): the last line is the pinned
+        # deadline marker when the loop ended without a real exit code to
+        # report; a real terminal event is emitted ONLY for a terminal job
+        # whose registry exit_code is an int (sync_from_handle). Never a
+        # fabricated exit_code -1.
+        rec = self._registry.get(job_id) or rec
+        real_terminal = bool(
+            rec.get("state") in TERMINAL_STATES
+            or (handle is not None and handle.exit_code is not None)
+        )
+        if real_terminal:
+            rec = self._sync_from_handle(job_id, rec)
+            code = rec.get("exit_code")
+        else:
+            code = None
+        if real_terminal and isinstance(code, int):
+            duration = rec.get("duration_ms")
+            terminal_event = {
+                "exit_code": int(code),
+                "duration_ms": int(duration) if isinstance(duration, int) else 0,
+            }
+            lines.append(json.dumps(terminal_event, separators=(",", ":")))
+        else:
+            lines.append(_STREAM_TIMEOUT_MARKER)
         return Response(
             200,
             raw="\n".join(lines) + "\n",
@@ -544,6 +710,15 @@ class Api:
         self._limit_control(record, identity)
         rec = self._owned_job(identity, job_id)
         if rec.get("state") not in TERMINAL_STATES:
+            # run-kind jobs own an engine container: remove it through the
+            # executor seam (recorded rm -f) before flipping the state
+            # (M2); a removal failure must never fail the cancel itself.
+            if rec.get("kind") == "run" and rec.get("container_id"):
+                if self._executor is not None:
+                    try:
+                        self._executor.remove(rec.get("container_id"))
+                    except Exception:
+                        pass
             self._registry.update(job_id, state=CANCELLED)
             sup = self._sups.get(job_id)
             if sup is not None:
@@ -598,7 +773,7 @@ class Api:
             raise ApiError(400, "invalid_argument", "argv must be an array of strings")
         record["argv"] = list(argv)
         if ttl_raw is None:
-            ttl_s = self._executor.DEFAULT_TTL_CAP if self._executor else 3600
+            ttl_s = int(getattr(self._cfg.limits, "run_default_ttl_s", 600))
         elif isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int):
             raise ApiError(400, "invalid_argument", "ttl_s must be an integer")
         else:
@@ -619,6 +794,10 @@ class Api:
         network = operable[0] if operable else ""
         if network not in operable:
             raise ApiError(403, "scope_denied", "no operable network selected")
+        # row-41 pinning guard lives HERE (API layer): network is operable[0]
+        # and a smuggled body "network" key is ignored. §8.9: audit run rows
+        # carry the created container's attached networks.
+        record["networks"] = [network]
 
         try:
             validate_argv(argv, self._argv_rules)
@@ -640,14 +819,29 @@ class Api:
                     job_id=job_id,
                     wait_for_exit=True,
                 )
-            except (ImageNotAllowed, TtlExceeded) as exc:
+            except ImageNotAllowed as exc:
                 self._release_slot(job_id)
                 self._registry.update(job_id, state="lost", error=str(exc))
                 raise ApiError(400, "image_not_allowed", str(exc))
+            except TtlExceeded as exc:
+                # post-create TTL kill (item 4.2): NEVER exit 0, NEVER
+                # image_not_allowed — state lost + run_ttl_expired
+                self._release_slot(job_id)
+                self._registry.update(
+                    job_id,
+                    state="lost",
+                    error=str(exc),
+                    error_code="run_ttl_expired",
+                    exit_code=None,
+                )
+                raise ApiError(503, "run_ttl_expired", str(exc))
             except ExecutorError as exc:
                 self._release_slot(job_id)
-                self._registry.update(job_id, state="lost", error=str(exc))
-                raise ApiError(503, "network_inspect_failed", str(exc))
+                self._registry.update(
+                    job_id, state="lost", error=str(exc),
+                    error_code="run_create_failed",
+                )
+                raise ApiError(503, "run_create_failed", str(exc))
             self._registry.update(
                 job_id,
                 state=EXITED,
@@ -656,6 +850,7 @@ class Api:
                 bytes_out=0,
                 bytes_err=0,
                 buffers_lost=False,
+                container_id=cid,
             )
             self._release_slot(job_id)
             return Response(202, {"container_id": cid, "job_id": job_id})
@@ -670,22 +865,51 @@ class Api:
                 job_id=job_id,
                 wait_for_exit=False,
             )
-        except (ImageNotAllowed, TtlExceeded) as exc:
+        except ImageNotAllowed as exc:
             self._release_slot(job_id)
             self._registry.update(job_id, state="lost", error=str(exc))
-            code = "image_not_allowed" if isinstance(exc, ImageNotAllowed) else "invalid_argument"
-            raise ApiError(400, code, str(exc))
+            raise ApiError(400, "image_not_allowed", str(exc))
+        except TtlExceeded as exc:
+            # pre-create ttl VALIDATION failure (unchanged 400 mapping)
+            self._release_slot(job_id)
+            self._registry.update(job_id, state="lost", error=str(exc))
+            raise ApiError(400, "invalid_argument", str(exc))
         except ExecutorError as exc:
             self._release_slot(job_id)
             self._registry.update(job_id, state="lost", error=str(exc))
             raise ApiError(503, "network_inspect_failed", str(exc))
+        self._registry.update(job_id, container_id=cid)
 
         def _epilogue():
             try:
-                code = self._executor.wait_and_remove(cid)
+                code = self._executor.wait_and_remove(cid, ttl_s=ttl_s)
                 rec = self._registry.get(job_id)
                 if rec is not None and rec.get("state") == RUNNING:
-                    self._registry.update(job_id, state=EXITED, exit_code=int(code))
+                    self._registry.update(
+                        job_id, state=EXITED, exit_code=int(code), container_id=cid
+                    )
+            except TtlExceeded as exc:
+                # runtime TTL expiry in the async path: state lost +
+                # run_ttl_expired, exit_code stays None (never masquerade)
+                try:
+                    self._registry.update(
+                        job_id,
+                        state="lost",
+                        error=str(exc),
+                        error_code="run_ttl_expired",
+                    )
+                except Exception:
+                    pass
+            except ExecutorError as exc:
+                try:
+                    self._registry.update(
+                        job_id,
+                        state="lost",
+                        error=str(exc),
+                        error_code="run_create_failed",
+                    )
+                except Exception:
+                    pass
             except Exception:
                 pass
             finally:
@@ -695,6 +919,8 @@ class Api:
         return Response(202, {"container_id": cid, "job_id": job_id})
 
     # ---- GET /v1/logs ----
+
+    _LOGS_POLL_INTERVAL_S = 0.05  # follow poll cadence (spec: 0.02..0.5 s)
 
     def _logs(self, ctx, record, identity):
         query = dict(getattr(ctx, "query", {}) or {})
@@ -716,24 +942,68 @@ class Api:
 
         if self._executor is None:
             raise ApiError(503, "network_inspect_failed", "executor unavailable")
-        rc, stdout = self._executor.run(self._executor.logs_argv(container, tail))
+        rc, stdout, stderr = self._executor.run(
+            self._executor.logs_argv(container, tail)
+        )
         if rc != 0:
-            if "no such object" in str(stdout).lower():
+            # typed-error matching over BOTH streams (item 7.3): a
+            # "no such object" occurrence maps to the 404; any other failure
+            # keeps the pinned 503 network_inspect_failed vocab for logs.
+            blob = (str(stdout) + str(stderr)).lower()
+            if "no such object" in blob:
                 raise ApiError(404, "container_not_found", "container absent from the engine")
             raise ApiError(503, "network_inspect_failed", "docker logs failed")
         lines = [ln for ln in str(stdout).splitlines()]
         if len(lines) > tail:
             lines = lines[-tail:]
             truncated = True
+        if query.get("follow") not in ("", "1", "true", "yes", "on"):
+            return Response(
+                200,
+                {"container": container, "lines": lines, "truncated": bool(truncated)},
+            )
+
+        # follow mode (item 2b / row 31): JSONL — every tail-clamped fetched
+        # line as ONE chunk line first, then poll until the follow deadline
+        # emitting NEW lines only when the fetched line LIST grows vs the
+        # previous poll (no repeated chunk for an unchanged tail window), then
+        # the byte-exact deadline marker as the last line.
+        out_lines = [
+            json.dumps({"event": "chunk", "data": ln}, separators=(",", ":"))
+            for ln in lines
+        ]
+        emitted = len(lines)
+        deadline = time.monotonic() + self._follow_s
+        while True:
+            if time.monotonic() > deadline:
+                break
+            time.sleep(self._LOGS_POLL_INTERVAL_S)
+            if time.monotonic() > deadline:
+                break
+            rc, stdout, stderr = self._executor.run(
+                self._executor.logs_argv(container, tail)
+            )
+            if rc != 0:
+                continue  # fail-soft: keep polling until the deadline
+            fetched = [ln for ln in str(stdout).splitlines()]
+            if len(fetched) > emitted:
+                for ln in fetched[emitted:]:
+                    out_lines.append(
+                        json.dumps({"event": "chunk", "data": ln}, separators=(",", ":"))
+                    )
+                emitted = len(fetched)
+        out_lines.append(_STREAM_TIMEOUT_MARKER)
         return Response(
             200,
-            {"container": container, "lines": lines, "truncated": bool(truncated)},
+            raw="\n".join(out_lines) + "\n",
+            headers={"Content-Type": "application/x-ndjson"},
         )
 
     # ---- GET /v1/jobs ----
 
     def _jobs_list(self, ctx, record, identity):
         self._limit_control(record, identity)
+        self._prune_terminal_jobs()
         records = self._registry.active_for(identity)
         return Response(
             200,

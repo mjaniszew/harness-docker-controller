@@ -6,6 +6,7 @@ Stdlib only.
 
 import datetime
 import ipaddress
+import math
 import threading
 import time
 
@@ -120,7 +121,7 @@ def rate_limited_response(rl):
         429,
         "rate_limited",
         "rate limit exceeded",
-        fields={"retry_after_s": float(rl.retry_after_s)},
+        fields={"retry_after_s": int(math.ceil(float(rl.retry_after_s)))},
     )
 
 

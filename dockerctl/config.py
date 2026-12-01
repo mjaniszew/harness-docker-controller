@@ -38,6 +38,8 @@ SECTIONS = {
         "logs_tail_default",
         "logs_tail_max",
         "follow_timeout_s",
+        "run_default_ttl_s",
+        "run_ttl_cap_s",
     },
     "containers": None,  # free-form: name -> anchored regex
     "compose": {"pinned_project_dir", "compose_files"},
@@ -57,6 +59,8 @@ _LIMIT_DEFAULTS = {
     "logs_tail_default": 200,
     "logs_tail_max": 1000,
     "follow_timeout_s": 60,
+    "run_default_ttl_s": 600,
+    "run_ttl_cap_s": 3600,
 }
 
 
