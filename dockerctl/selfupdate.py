@@ -8,9 +8,24 @@ Ordering contract (FakeExecutor-recorded, RED rows 17-21):
   3. docker pull <image>
   4. compose up -d (override pins the cutover image)
   5. inspect health (engine signal, never a TCP probe)
-       unhealthy -> rollback: compose up -d pinned last-good; re-inspect
+       unhealthy OR unverifiable -> rollback: compose up -d pinned
+         last-good; re-inspect (rollbacks are fail-closed, P3 review
+         major 5: a failed rollback `up` rc raises after the rollback
+         event is recorded)
        healthy   -> success
-Bare ':latest' ref -> ImageRefError (image_not_allowed) BEFORE anything runs.
+  Bare ':latest' ref -> ImageRefError (image_not_allowed) BEFORE anything runs.
+
+Cutover verdict semantics (P3 review major 6, binding): the health gate
+is FAIL-CLOSED. ONLY a verified-healthy signal (verdict True) completes
+the update; an UNVERIFIABLE signal (verdict None: inspect failed or
+carried no Health payload) also rolls back to the recorded last-good
+instead of declaring "update-done-unverified" on the new image. The
+"honest in-flight window" alternative was rejected: leaving an update
+in-flight on an unverifiable signal would silently disable the watchdog
+backstop (SS8.7 row 24) without ever converging. The watchdog (SS8.7)
+remains the backstop for the re-pinned last-good, and the state file
+records the rollback event. References: P3 review major 6, plan row 20,
+design SS8.6.
 
 Canned-result contract (FakeExecutor-style runners carrying _results):
 compose up calls are answered (0,'','') WITHOUT consuming a canned slot; the
@@ -131,10 +146,12 @@ class SelfUpdateDriver:
     def _inspect_healthy(self, target):
         """Three-valued: None = health signal UNAVAILABLE (inspect failed or
         carried no Health payload); True = explicit healthy; False =
-        explicit unhealthy/failing. The cutover gate only rolls back on an
-        EXPLICIT unhealthy reading; an unverifiable signal is recorded as
-        health_known=False in the state file and the watchdog (SS8.7)
-        remains the backstop — the compose healthcheck (start_period 120 s,
+        explicit unhealthy/failing. The cutover gate is FAIL-CLOSED
+        (P3 review major 6): only an EXPLICIT healthy reading completes
+        the update; an unverifiable signal rolls back to the recorded
+        last-good (health_known=False) instead of declaring success, and
+        the watchdog (SS8.7) remains the backstop over the re-pinned
+        last-good — the compose healthcheck (start_period 120 s,
         retries 3) is still the engine-side authority."""
         rc, out, _err = self._run(["inspect", target], timeout_s=30)
         if rc != 0:
@@ -217,19 +234,20 @@ class SelfUpdateDriver:
 
         # 5. health gate via docker inspect (engine signal; no TCP probe)
         verdict = self._inspect_healthy(self._compose_ps_target(timeout_s))
-        if verdict is not False:
+        if verdict is True:
+            # verified healthy cutover ONLY (P3 review major 6)
             self._clear_inflight()
-            _append_state(
-                state_path, current, digest or "unknown",
-                event="update-done" if verdict is True else "update-done-unverified",
-            )
+            _append_state(state_path, current, digest or "unknown", event="update-done")
             return {
                 "rolled_back": False,
                 "image": image,
                 "tag": current,
-                "health_known": verdict is True,
+                "health_known": True,
             }
-
+        # verdict False (explicit unhealthy) OR None (unverifiable) BOTH
+        # roll back: fail-closed (P3 review major 6). An unverifiable
+        # cutover signal never declares success on the broken-unknown
+        # image; the watchdog (SS8.7) remains the backstop afterwards.
         # rollback: up -d pinned to the recorded last-good (row 20); the
         # `up` return value is checked (P3fix major 5): a FAILED rollback
         # up is a fail-closed verdict — the rollback event is still
