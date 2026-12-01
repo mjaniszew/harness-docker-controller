@@ -230,12 +230,19 @@ class SelfUpdateDriver:
                 "health_known": verdict is True,
             }
 
-        # rollback: up -d pinned to the recorded last-good (row 20)
+        # rollback: up -d pinned to the recorded last-good (row 20); the
+        # `up` return value is checked (P3fix major 5): a FAILED rollback
+        # up is a fail-closed verdict — the rollback event is still
+        # appended, then the driver raises instead of faking success.
         override = self._override_for(LAST_GOOD_TAG)
-        self._compose("up", ["-d"], timeout_s, override_extra=override)
+        rc_rb, _out, _err = self._compose("up", ["-d"], timeout_s, override_extra=override)
         rolled = self._inspect_healthy(self._compose_ps_target(timeout_s))
         self._clear_inflight()
         _append_state(state_path, LAST_GOOD_TAG, digest or "unknown", event="rollback")
+        if rc_rb != 0:
+            raise SelfUpdateError(
+                "upstream_error", "rollback compose up failed (rc=%s)" % rc_rb
+            )
         if rolled is False:
             raise SelfUpdateError(
                 "upstream_error",
