@@ -1,0 +1,64 @@
+# harness-docker-controller
+
+Host-side hardened control surface for a Docker agent harness. One daemon
+runs on the host (systemd unit `dockerctl`); agent containers reach it only
+over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
+
+## What the daemon does
+
+- **Three-source auth union**: a request is authenticated if its bearer
+  token matches ANY of `[auth] keys` (inline 64-hex keys), `keys_file`
+  (one 64-hex key per line, 0600), or the directory-sourced
+  `/var/lib/dockerctl/tokens/token` file. Union auth accepts all three.
+  Boot is fail-closed on zero credentials; identity precedence favors
+  config-sourced keys over directory-sourced tokens when namespacing.
+- **Namespaced identity**: `[containers]` anchored regexes map logical
+  names to containers; the operable set is the `[networks] operable`
+  networks' members, never a wildcard.
+- **Network gate**: one HTTPS listener bound per resolved `accept_from`
+  gateway IP (never 0.0.0.0); non-member sources get a pre-auth
+  `403 source_network_denied`.
+- **Exec/logs/run/jobs surface**: bounded exec + log ring buffers, `/v1/run`
+  ephemeral workloads with TTL caps, in-flight job registry.
+- **Confirm gate**: host-side intent store with one-time 10-min tokens
+  bound to op+payload (dockerctl/gate.py).
+- **Self-update + watchdog host tooling**: SelfUpdateDriver
+  (dockerctl/selfupdate.py, record-last-good -> health-gated recreate with
+  fail-closed rollback) plus the independent host watchdog
+  (packaging/dockerctl-watchdog.sh, systemd timer, 30 s cadence).
+
+## Repo layout
+
+    dockerctl/    host-side daemon + host tooling (daemon, executor, gate,
+                  selfupdate, watchdog logic; stdlib only)
+    client/       standalone agent-side client + CLI (stdlib-only,
+                  self-contained; safe to copy into an agent image)
+    hermes/       thin Hermes tool wrapper (health()/jobs(), no policy)
+    packaging/    systemd unit template + dockerctl-watchdog.sh
+    config/       example configuration (dockerctl.example.ini)
+    tests/        unit + contract battery
+    docs/         this documentation (RUNBOOK.md is the operator deliverable)
+    examples/     safe CLI + python usage examples
+
+## Quickstart
+
+1. Install + verification steps (ordered, each with its verify command):
+   docs/RUNBOOK.md section A.
+2. Token rotation mechanics and the directory-mount rule: RUNBOOK section B.
+3. First request after a recreate returns one 403: RUNBOOK section C.
+4. Self-update protocol and supervised drill: RUNBOOK section D.
+5. Watchdog behavior and incident records: RUNBOOK section E.
+6. Daemon unreachable from the agent: RUNBOOK section F.
+7. Uninstall + artifact inventory: RUNBOOK section G.
+8. Audit-log rotation: RUNBOOK section H.
+9. Compose image allowlist rules: RUNBOOK section I.
+10. Secrets hygiene: RUNBOOK section L.
+
+## Pointers
+
+Design detail and decision history: IMPLEMENTATION-PLAN.md and
+DESIGN-PROPOSALS.md in the project results dir.
+
+Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
+file list was never delivered; audit rotation currently relies on host
+logrotate configuration by the operator. See P4-summary.md.

@@ -1,0 +1,194 @@
+# harness-docker-controller Operations Runbook
+
+Operator runbook for the dockerctl daemon. Paths: the daemon state root is
+`/var/lib/dockerctl` (`[server] state_dir`); the agent-side secrets mount is
+`/run/secrets/dockerctl` (read-only directory mount). All commands are quoted
+exactly as they should be run; token material is never printed or logged.
+
+### A. Install + verification
+
+Perform the steps in this exact order; each step carries its verify command.
+
+1. Empty git repo created by the user; agent commits locally, NEVER pushes
+   (pushing is the user's action).
+   Verify: `git status --short --branch`
+2. Review config/dockerctl.example.ini; install 0640 to
+   /etc/dockerctl/dockerctl.ini; edit allowlists. Provision [auth] keys
+   (>=1 opaque 64-hex key in keys and/or keys_file 0600, one key per line)
+   BEFORE first start - boot is fail-closed on zero keys.
+   Verify: `stat -c "%a %U:%G" /etc/dockerctl/dockerctl.ini`
+3. `sudo ./install.sh --dry-run` - prints every action, changes nothing.
+4. `sudo ./install.sh` - creates user dockerctl (+docker group), generates
+   CA + server cert with an IP SAN per resolved accept_from gateway, writes
+   one-line tokens/token, renders+enables the unit; verify:
+   `systemctl is-active dockerctl` -> active.
+5. Network-gate verification: "ss -ltnp piped to grep 8443 shows one bound
+   listener per accept_from gateway; none on 0.0.0.0" then from a member
+   container /health -> 200; a non-member bridge probe -> 403
+   source_network_denied.
+6. Add RO mount to agent compose: host tokens/ -> /run/secrets/dockerctl:ro;
+   the mount must contain ONLY token, ca.crt (plus token.grace during
+   rotation) - nothing else ever lives in this mount.
+   Verify: `ls -1 /run/secrets/dockerctl` (member container) shows only
+   token, ca.crt (plus token.grace during rotation).
+7. From container: `dockerctl health` and raw
+   `curl --cacert ... https://GATEWAY-HOST:8443/health` - both 200.
+8. `sudo tail -n 1 /var/lib/dockerctl/audit/audit.jsonl` - record appeared,
+   incl. peer_ip / source_network / identity_source.
+
+### B. Token rotation runbook (8.8 mechanics)
+
+Note (binding scope): "this runbook applies to directory-sourced credentials
+only; [auth] config keys/keys_file are static infrastructure credentials -
+changed by config edit + daemon restart (union auth continues throughout;
+identity precedence favors config)."
+
+The mechanics (design 8.8): the token DIRECTORY is bind-mounted read-only
+into the container - never the file itself. A single-file bind mount pins
+the inode: a host-side atomic rename replaces the path with a new inode that
+the container's mount never follows, so rotation without container action is
+impossible with a file mount. Instead, the host writes the new token file
+into that directory and atomically swaps names inside it (e.g.
+token.old <-> token); the daemon re-reads the directory on its short timer;
+both tokens authenticate during a bounded dual-token grace window
+(token.grace marker; retire the old token after the grace window).
+
+- CA cert lives in the same read-only directory and follows the same swap
+  pattern if ever rotated.
+- The client side needs no restart: per-attempt token re-resolution means
+  each request picks up the swapped file content automatically
+  (client/dockerctl_client.py re-reads the token file on EVERY attempt;
+  never cached at init).
+
+### C. One-403-after-recreate note
+
+"after a self-update/watchdog recreate the agent container's IP may change;
+the bounded on-miss refresh covers it, but the first request after a
+health-checked recreate may see one 403 source_network_denied while the
+cache refreshes - do not misread as an outage; client backoff absorbs it."
+
+The hardened client absorbs this single 403 automatically (exactly one extra
+attempt); a persistent source_network_denied stays surfaced with structured
+guidance.
+
+### D. Self-update runbook (SS8.6; P3fix major 6 fail-closed)
+
+Sequence:
+
+1. record-last-good (tag + digest to the daemon-written JSONL state file
+   under /var/lib/dockerctl)
+2. staged recreate
+3. health-gated cutover (compose healthcheck start_period 120 s)
+4. rollback on ANY unhealthy/uncertain cutover verdict: fail-closed (if the
+   post-recreate health verdict cannot be confirmed, the driver rolls back -
+   never stays on an unverifiable state)
+5. rollback `docker compose up -d` pinned to the recorded last-good
+   tag+digest; rollback failure raises an error rather than reporting
+   success.
+
+Incident inspection: the JSONL state file records each transition; digests
+are verified via docker image inspect before rollback; if the recorded tag
+was overwritten, roll back to the recorded digest when the image is still
+present, otherwise re-pin the recorded latest and alert.
+
+Supervised drill (user-run): deliberately failing healthcheck -> automatic
+rollback to last-good -> stack survives (no-brick proof).
+
+Invocation status: deploy is /v1/compose (confirm-gated, compose-layer image
+validation); see section J for the unwired SelfUpdateDriver note.
+
+### E. Watchdog incident runbook (SS8.7)
+
+- systemd timer (dockerctl-watchdog.timer, 30 s) runs
+  packaging/dockerctl-watchdog.sh; it inspects container healthcheck state
+  via docker inspect, NEVER touches the docker daemon itself, and only
+  recreates agent containers from the last-good recorded state.
+- Guards: counts failures only against a container whose uptime exceeds the
+  compose start_period (120 s); acquires an exclusive flock on a host lock
+  file (single-writer: skips acting while the daemon's state file records an
+  update in flight or within a cool-down after a recreate).
+- Incident records append as JSONL to
+  /var/lib/dockerctl/watchdog/incidents.jsonl.
+
+### F. Unreachable-daemon diagnosis ("when the API is unreachable")
+
+The hardened client returns a degraded ClientResult (never raises): error
+code unreachable, degraded True, guidance text. The client's guidance,
+verbatim:
+
+"Unreachable daemon. A 403 source_network_denied right after a recreate is
+the cache refresh, not an outage - the client absorbs the first one and
+retries. This degraded report keeps the daemon retry-safe: re-run the call
+after verifying the daemon host and port."
+
+Operator checklist:
+
+1. daemon active? `systemctl is-active dockerctl`
+2. correct base URL `https://GATEWAY-HOST:8443`
+3. source network of the agent still inside accept_from
+4. re-run the call. A standing 403 source_network_denied is policy (not an
+   outage): check secrets material and accept_from.
+
+### G. Uninstall and cleanup
+
+- `sudo systemctl disable --now dockerctl dockerctl-watchdog.timer`
+- remove the rendered unit files, the agent compose RO-mount reference,
+  /etc/dockerctl/dockerctl.ini; retain or archive /var/lib/dockerctl (audit
+  trail) per site policy
+- `sudo ./install.sh --uninstall` only when the installer provides it.
+  Checked: install.sh supports exactly `--dry-run` and `-h|--help`; any
+  other argument exits 2, so NO uninstall flag is provided. Manual removal
+  per the bullet list above (plus `usermod -rG docker dockerctl` and
+  `userdel dockerctl` if you also retire the service user) is the path.
+- Artifacts the install created: user dockerctl (+docker group membership),
+  CA certs (/var/lib/dockerctl/ca), server cert + key
+  (/var/lib/dockerctl/server.crt, server.key), tokens/ dir + one-line
+  tokens/token, the rendered /etc/dockerctl/dockerctl.ini, the systemd unit
+  /etc/systemd/system/dockerctl.service, and the state dir /var/lib/dockerctl
+  (audit/, confirm/, last-good.jsonl, watchdog/, watchdog-override.yaml).
+
+### H. Audit-volume note
+
+"off-network denial attempts are pre-auth and not rate-limited; logrotate
+covers rotation, and a coarse per-IP deny counter (NDJSON-only) absorbs
+scanner noise beyond a threshold."
+
+Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
+file list was never delivered; audit rotation currently relies on host
+logrotate configuration by the operator. See P4-summary.md.
+
+### I. Compose image allowlist note (P3 minor 1)
+
+Operators must allowlist the FULL repo-with-registry string such as
+registry.local/bob-the-agent:tag, never the bare image name - the compose
+surface validates image refs against the [images] allow list including
+registry prefix and explicit non-latest tag. An entry like 'bob-the-agent'
+does NOT authorize 'registry.local/bob-the-agent:v1'.
+
+### J. M4 deviation (SelfUpdateDriver unwired)
+
+SelfUpdateDriver is implemented and tested on the host side
+(dockerctl/selfupdate.py) but intentionally UNWIRED from the running daemon
+(deviation documented in the module docstring and config/dockerctl.example.ini).
+Do not expect a daemon config knob that triggers self-update; the supervised
+drill remains the operator-run path. Quoted from the module docstring:
+
+"Wiring it behind a daemon route is deferred to P4 pending plan sign-off -
+this note is the deviation record required by the review."
+
+### K. Hermes tool usage
+
+hermes/dockerctl_tool.py exposes health()/jobs() thin wrappers (no policy);
+required paths as in the module docstring (/run/secrets/dockerctl read-only
+mount with token and ca.crt; base URL https://GATEWAY-HOST:8443); guidance
+text comes from the client unchanged. The CLI (client/dockerctl) offers
+health + jobs subcommands with --base-url/--secrets-dir/--ca-file/
+--timeout-s/--max-retries/--backoff-s/--backoff-max-s/--per-request-timeout-s
+flags; failures emit structured JSON on stderr with exit 1.
+
+### L. Secrets hygiene
+
+Token material lives only under the read-only secrets mount; never logged,
+never echoed (client omission rule: no Authorization header when no token
+resolves; structured guidance carries no token material); audit records
+contain no tokens (P1 invariant).
