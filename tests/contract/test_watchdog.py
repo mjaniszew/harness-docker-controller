@@ -95,10 +95,10 @@ def test_watchdog_statefile_skip_e2e(tmp_path):
     watchdog reader (the script greps the same JSONL)."""
     from dockerctl.statefile import set_inflight, read_inflight, clear_inflight
 
-    path = str(tmp_path / "last-good.jsonl")
+    path = tmp_path / "last-good.jsonl"
     path.write_text("{}\n")
-    assert read_inflight(path) is False
-    set_inflight(path)
-    assert read_inflight(path) is True
-    clear_inflight(path)
-    assert read_inflight(path) is False
+    assert read_inflight(str(path)) is False
+    set_inflight(str(path))
+    assert read_inflight(str(path)) is True
+    clear_inflight(str(path))
+    assert read_inflight(str(path)) is False

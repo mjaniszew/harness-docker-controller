@@ -64,7 +64,7 @@ def test_statefile_inflight_marker(tmp_path):
     assert statefile.read_inflight(str(path)) is False
     statefile.set_inflight(str(path))
     assert statefile.read_inflight(str(path)) is True
-    read_last_good(str(path), tag="bob-the-agent:1.0.4", digest="sha256:%s" % ("b" * 64), ts=1.0)
+    write_last_good(str(path), "bob-the-agent:1.0.4", "sha256:%s" % ("b" * 64), 1.0)
     assert statefile.read_last_good(str(path))["tag"] == "bob-the-agent:1.0.4"
     assert statefile.read_inflight(str(path)) is True  # marker survives record appends
     statefile.clear_inflight(str(path))

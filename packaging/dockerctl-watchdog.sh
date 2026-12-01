@@ -1,0 +1,149 @@
+#!/bin/sh
+# dockerctl-watchdog — host-side independent supervisor (design SS8.7).
+#
+# systemd timer (dockerctl-watchdog.timer) runs this script every 30 s;
+# the script is deliberately INDEPENDENT of the daemon: it reads the
+# agent container healthcheck state via `docker inspect` and, only on
+# ~2 min of SUSTAINED failure for a container older than the compose
+# start_period (120 s), recreates the agent from the recorded last-good tag
+# (state/last-good.jsonl) through compose with the host-owned
+# watchdog-override.yaml. It NEVER touches the docker daemon itself.
+#
+# Config knobs (exported before exec):
+#   DOCKERCTL_STATE_DIR       (default /var/lib/dockerctl)
+#   DOCKERCTL_COMPOSE_DIR     (pinned compose project dir)
+#   DOCKERCTL_COMPOSE_FILE    (default compose.yaml)
+#   DOCKERCTL_AGENT_NAME      (default bob-the-agent)
+#   DOCKERCTL_FAIL_THRESHOLD  (default 4 fails x 30 s ~ 2 min sustained)
+#   DOCKERCTL_START_PERIOD_S  (default 120 — the compose start_period)
+#   DOCKERCTL_PROJECT_NAME    (default bob-the-agent)
+set -u
+
+STATE_DIR="${DOCKERCTL_STATE_DIR:-/var/lib/dockerctl}"
+COMPOSE_DIR="${DOCKERCTL_COMPOSE_DIR:-/opt/data/projects/bob-the-agent}"
+COMPOSE_FILE="${DOCKERCTL_COMPOSE_FILE:-compose.yaml}"
+AGENT="${DOCKERCTL_AGENT_NAME:-bob-the-agent}"
+THRESHOLD="${DOCKERCTL_FAIL_THRESHOLD:-4}"
+START_PERIOD_S="${DOCKERCTL_START_PERIOD_S:-120}"
+PROJECT_NAME="${DOCKERCTL_PROJECT_NAME:-bob-the-agent}"
+
+STATE_FILE="$STATE_DIR/last-good.jsonl"
+INCIDENTS="$STATE_DIR/watchdog/incidents.jsonl"
+OVERRIDE="$STATE_DIR/watchdog-override.yaml"
+FAIL_FILE="$STATE_DIR/watchdog/fail-count"
+
+log() {
+    # NDJSON line to stdout (journald captures); ts ISO-8601 UTC
+    printf '{"ts":"%s","event":"%s","fields":%s}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%S%z)" "$1" "$2"
+}
+
+# --- 1. single-writer: only ONE watchdog instance acts at a time ---
+exec 9>"$STATE_DIR/watchdog.lock" 2>/dev/null || {
+    log "lock_unavailable" '{"detail":"state dir unreadable"}'
+    exit 0
+}
+flock -n 9 || {
+    log "skip_busy" '{"detail":"another watchdog instance holds the flock"}'
+    exit 0
+}
+
+# --- 2. in-flight/cool-down skip (the state file is the shared record) ---
+inflight=$(grep -o '"inflight": *true' "$STATE_FILE" 2>/dev/null | tail -n 1)
+if [ -n "$inflight" ]; then
+    FAIL_FILE="$STATE_DIR/watchdog/fail-count"
+    : > "$FAIL_FILE"
+    log "skip_inflight" '{"detail":"update in flight per last-good.jsonl"}'
+    exit 0
+fi
+
+# --- 3. health signal (docker inspect; engine-side healthcheck) ---
+health=$(docker inspect --format '{{.State.Health.Status}}' "$AGENT" 2>/dev/null)
+started=$(docker inspect --format '{{.State.StartedAt}}' "$AGENT" 2>/dev/null)
+if [ -z "$health" ]; then
+    log "inspect_failed" '{"detail":"no health signal; no action (fail-closed)"}'
+    exit 0
+fi
+
+case "$health" in
+    healthy)
+        : > "$FAIL_FILE" 2>/dev/null
+        log "healthy" '{"health":"healthy"}'
+        exit 0
+        ;;
+    starting|none)
+        # start_period grace: a starting container is NEVER counted
+        log "grace" "{\"health\":\"$health\"}"
+        exit 0
+        ;;
+    unhealthy|failing) ;;
+    *)
+        log "unknown_state" "{\"health\":\"$health\"}"
+        exit 0
+        ;;
+esac
+
+# --- 4. start_period guard: uptime must exceed 120 s ---
+now=$(date +%s)
+start=$(date -u -d "$started" +%s 2>/dev/null || echo "$now")
+uptime=$((now - start))
+if [ "$uptime" -le "$START_PERIOD_S" ]; then
+    log "grace_uptime" "{\"uptime_s\":$uptime,\"start_period_s\":$START_PERIOD_S}"
+    exit 0
+fi
+
+# --- 5. sustained-failure counter (~4 fails at the 30 s cadence ~ 2 min) ---
+count=0
+[ -f "$FAIL_FILE" ] && count=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$FAIL_FILE"
+if [ "$count" -lt "$THRESHOLD" ]; then
+    log "counting" "{\"failures\":$count,\"threshold\":$THRESHOLD}"
+    exit 0
+fi
+
+# --- 6. last-good lookup from the state file (tag + digest) ---
+last_good=$(grep -o '"tag":"[^"]*"' "$STATE_FILE" 2>/dev/null | tail -n 1 | cut -d'"' -f4)
+digest=$(grep -o '"digest":"[^"]*"' "$STATE_FILE" 2>/dev/null | tail -n 1 | cut -d'"' -f4)
+if [ -z "$last_good" ]; then
+    log "no_last_good" '{"detail":"state file has no last-good record"}'
+    exit 0
+fi
+
+# --- 7. last-good tag must still exist (image inspect), else the digest ---
+tag="$last_good"
+if ! docker image inspect "$tag" >/dev/null 2>&1; then
+    if [ -n "$digest" ] && [ "$digest" != "unknown" ] \
+        && docker image inspect "$digest" >/dev/null 2>&1; then
+        tag="$digest"
+        log "digest_fallback" "{\"tag\":\"$tag\"}"
+    else
+        # tag overwritten AND digest gone: re-pin latest + alert (SS8.7)
+        tag="bob-the-agent:latest"
+        log "re_pin_latest" '{"detail":"last-good tag AND digest missing"}'
+    fi
+fi
+
+# --- 8. host-owned override pinning the last-good image ---
+mkdir -p "$(dirname "$OVERRIDE")"
+printf 'services:\n  agent:\n    image: %s\n' "$tag" > "$OVERRIDE"
+chmod 0640 "$OVERRIDE"
+
+# --- 9. recreate (compose -p <pinned project> with the override; --no-deps) ---
+if docker compose -p "$PROJECT_NAME" \
+        --project-directory "$COMPOSE_DIR" \
+        -f "$COMPOSE_DIR/$COMPOSE_FILE" \
+        -f "$OVERRIDE" \
+        up -d --no-deps agent; then
+    : > "$FAIL_FILE"
+    log "recreate" "{\"tag\":\"$tag\",\"digest\":\"$digest\",\"failures\":$count}"
+else
+    log "recreate_failed" '{"rc":"nonzero"}'
+fi
+
+# --- 10. incident record (host-side JSONL, SS8.7) ---
+mkdir -p "$(dirname "$INCIDENTS")"
+printf '{"ts":"%s","event":"recreate","health_status":"%s","failures":%s,"action":"recreate-last-good","tag":"%s","digest":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%S%z)" "$health" "$count" "$tag" "$digest" \
+    >> "$INCIDENTS"
+exit 0

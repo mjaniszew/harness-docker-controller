@@ -1,0 +1,7 @@
+# watchdog-override.yaml — host-owned override pinning the last-good image.
+# Owned by root (0640), written ONLY by the watchdog and the daemon's
+# self-update driver (SS8.6/8.7): never agent-writable, never in the
+# pinned compose project. Content is rendered at recreate time:
+services:
+  agent:
+    image: bob-the-agent:last-good

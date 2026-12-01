@@ -1,0 +1,13 @@
+# dockerctl-watchdog.timer — 30 s cadence (open-question 7 default):
+# ~4 consecutive failed healthchecks across ~2 min sustained failure.
+[Unit]
+Description=dockerctl agent watchdog timer (30 s cadence)
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=30
+AccuracySec=5
+Unit=dockerctl-watchdog.service
+
+[Install]
+WantedBy=timers.target

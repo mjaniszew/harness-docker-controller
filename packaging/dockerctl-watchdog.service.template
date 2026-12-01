@@ -1,0 +1,21 @@
+# dockerctl-watchdog.service — oneshot running the watchdog script (SS8.7).
+# The companion timer (dockerctl-watchdog.timer) fires it every WatchdogSec.
+[Unit]
+Description=dockerctl agent watchdog (independent host-side supervisor)
+Wants=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dockerctl-watchdog
+# environment pins (rendered by install.sh when paths differ)
+Environment=DOCKERCTL_STATE_DIR=/var/lib/dockerctl
+Environment=DOCKERCTL_COMPOSE_DIR=/opt/data/projects/bob-the-agent
+Environment=DOCKERCTL_AGENT_NAME=bob-the-agent
+User=root
+Group=docker
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/dockerctl

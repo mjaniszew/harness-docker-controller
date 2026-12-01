@@ -1,0 +1,322 @@
+"""P3 daemon-side additions: ApiComposeConfirm mixin.
+
+Routes: POST /v1/compose (pinned compose surface + dangerous gate) and
+POST /v1/confirm (intent -> approval -> one-time token). The mixin is
+composed into the Api class; all errors pass through the pinned ApiError
+shape. The compose EXECUTION funnels through the single Executor seam
+(argv lists; zero agent-supplied paths).
+"""
+
+import json
+import os
+import time
+import uuid
+
+from .audit import utc_ts
+from .compose_scope import (
+    ACTION_ENUM,
+    PROJECT_PIN,
+    ComposeScopeError,
+    classify_action,
+    compose_cli_argv,
+    enforce_project_pin,
+    networks_within_operable,
+    parse_compose_networks,
+    validate_compose_file,
+    validate_action,
+)
+from .gate import TOKEN_TTL_S, IntentStore
+from .middleware import Response
+from .api import ApiError
+
+_COMPOSE_ENV = "DOCKERCTL_COMPOSE_STATE"
+_CALLS_ENV = "DOCKERCTL_COMPOSE_CALLS"
+
+
+def _compose_scope_cfg(cfg):
+    compose = getattr(cfg, "compose", None)
+    pinned = str(getattr(compose, "pinned_project_dir", "") or "")
+    files = list(getattr(compose, "compose_files", []) or ["compose.yaml"])
+    return pinned, files
+
+
+class ApiComposeConfirm:
+    """Compose + confirmation-gate handlers (mixin over Api)."""
+
+    def _gate_store(self):
+        """The IntentStore bound to the daemon state dir (state/confirm)."""
+        if getattr(self, "_gate", None) is None:
+            state_dir = str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl"))
+            self._gate = IntentStore(os.path.join(state_dir, "confirm"))
+        return self._gate
+
+    # ---- POST /v1/confirm ----
+
+    def _confirm(self, ctx, record, identity):
+        self._limit_control(record, identity)
+        body = self._body(ctx)
+        intent_id = body.get("intent_id")
+        store = self._gate_store()
+        now = time.monotonic()
+        if intent_id is None:
+            # step 1: NEW intent (op + payload)
+            op = body.get("op")
+            payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+            if not isinstance(op, str) or not op.strip():
+                raise ApiError(400, "invalid_argument", "op must be a non-empty string")
+            rec = store.create_intent(op, payload, now=now)
+            record["outcome"] = "ok"
+            return Response(202, {
+                "intent_id": rec["intent_id"],
+                "status": rec["status"],
+                "expires_at": rec["expires_at"],
+            })
+        # step 2: an intent_id present -> issue the one-time token IF the
+        # intent is approved and unexpired (the dockerctl-confirm approve
+        # wrote the approval into the same store)
+        eff = store.get_intent(intent_id)
+        if eff is None:
+            raise ApiError(403, "confirm_expired", "unknown intent")
+        rec = store.issue_token(intent_id, now=now)
+        if rec is None:
+            raise ApiError(
+                403, "confirm_expired",
+                "intent not approved, already issued, or expired",
+            )
+        record["outcome"] = "ok"
+        return Response(201, {
+            "confirmation_token": rec["confirmation_token"],
+            "expires_in_s": int(rec["expires_in_s"]),
+            "intent_id": intent_id,
+        })
+
+    # ---- POST /v1/compose ----
+
+    def _consume_token(self, record, token, op, payload):
+        """One-time token validation bound to op + payload; None -> 403."""
+        if not isinstance(token, str) or not token:
+            raise ApiError(403, "confirm_expired", "missing confirmation token")
+        bound = self._gate_store().consume(token, op, payload, now=time.monotonic())
+        if bound is None:
+            raise ApiError(403, "confirm_expired", "token expired, unknown, or already used")
+        record["confirm_intent_id"] = bound.get("intent_id")
+        return bound
+
+    def _compose(self, ctx, record, identity):
+        self._limit_control(record, identity)
+        body = self._body(ctx)
+
+        try:
+            # 1. action enum (row 9)
+            action = validate_action(body.get("action"))
+
+            # 2. project pin (row 10) — value != pin -> scope_denied
+            enforce_project_pin(body.get("project"))
+            record["target"] = "compose:%s" % PROJECT_PIN
+
+            # 3. compose-file allowlist (row 11) + dangerous classifier below
+            pinned_dir, allowlist = _compose_scope_cfg(self._cfg)
+            if os.environ.get(_COMPOSE_ENV):
+                pinned_dir = os.environ[_COMPOSE_ENV]
+                cfg_files = list(getattr(self._cfg.compose, "compose_files", []) or [])
+                if cfg_files:
+                    allowlist = cfg_files
+            compose_file = body.get("compose_file") or (
+                allowlist[0] if allowlist else "compose.yaml"
+            )
+            validated_file = validate_compose_file(compose_file, allowlist)
+        except ComposeScopeError as exc:
+            status = 403 if exc.code == "scope_denied" else 400
+            raise ApiError(status, exc.code, str(exc))
+
+        has_image = body.get("image") is not None
+        kind = classify_action(action, has_image=has_image)
+        payload = {k: body.get(k) for k in ("action", "project", "compose_file", "image", "pull") if k in body}
+
+        # 4. dangerous gate BEFORE anything executes (rows 13/14/8):
+        #    down; any up carrying an image (deploy/self-update)
+        if kind == "dangerous":
+            token = body.get("confirmation_token")
+            if token is None:
+                intent = self._gate_store().create_intent(
+                    "compose.%s" % action, payload, now=time.monotonic()
+                )
+                raise ApiError(
+                    403, "confirm_required",
+                    "dangerous compose op requires host-side approval",
+                    fields={"intent_id": intent["intent_id"]},
+                )
+            self._consume_token(record, token, "compose.%s" % action, payload)
+
+        # 5. compose network validation BEFORE the executor (row 28): parse
+        #    the pinned project's compose file; networks + network_mode must
+        #    resolve within operable (up/deploy included)
+        operable = [str(n) for n in (self._cfg.networks.operable or [])]
+        doc = self._read_compose_doc(pinned_dir, validated_file)
+        parsed = parse_compose_networks(doc)
+        try:
+            networks_within_operable(parsed, operable, action=action)
+        except ComposeScopeError as exc:
+            raise ApiError(403, exc.code, str(exc))
+
+        # 6. image allowlist on deploy (bare :latest ban, SS8.6 (a))
+        if has_image:
+            image = str(body.get("image") or "").strip()
+            if self._executor is not None:
+                try:
+                    self._executor.validate_image(image)
+                except Exception as exc:
+                    code = str(getattr(exc, "code", "image_not_allowed"))
+                    raise ApiError(400, "image_not_allowed", str(exc))
+
+        # 7. execute through the single Executor seam (recorded argv)
+        return self._compose_execute(
+            record, identity, action, validated_file, pinned_dir, body, has_image,
+        )
+
+    def _read_compose_doc(self, pinned_dir, compose_file):
+        """Minimal stdlib compose parse: try PyYAML (absent in prod) then a
+        tiny indentation-based parser for the service networks subset."""
+        import re as _re
+        path = os.path.join(str(pinned_dir), str(compose_file))
+        doc = {"services": {}, "networks": {}}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError:
+            return doc  # absent file: empty doc (nothing to validate)
+        try:
+            import yaml  # type: ignore  # test-only affordance; stdlib-only prod
+            loaded = yaml.safe_load(raw)
+            if isinstance(loaded, dict):
+                return {
+                    "services": loaded.get("services") or {},
+                    "networks": loaded.get("networks") or {},
+                }
+        except ImportError:
+            pass
+        except Exception:
+            return doc
+        # indentation-based fallback: services.X.networks: [..] / network_mode
+        section = None
+        service = None
+        for line in raw.splitlines():
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            text = line.strip()
+            if indent == 0 and text.endswith(":"):
+                section = text[:-1]
+                service = None
+                continue
+            if section == "services" and indent == 2 and text.endswith(":"):
+                service = text[:-1]
+                doc["services"].setdefault(service, {})
+                continue
+            if section == "services" and service is not None and indent >= 4:
+                m = _re.match(r"(networks|network_mode):\s*(.*)$", text)
+                if m:
+                    key, value = m.group(1), m.group(2).strip()
+                    if key == "networks":
+                        names = []
+                        if value.startswith("["):
+                            inner = value.strip("[]")
+                            names = [n.strip() for n in inner.split(",") if n.strip()]
+                        elif value:
+                            names = [value]
+                        doc["services"][service].setdefault("networks", [])
+                        doc["services"][service]["networks"].extend(names)
+                    else:
+                        doc["services"][service]["network_mode"] = value
+            if section == "networks" and indent == 2 and text.endswith(":"):
+                name = text[:-1]
+                doc["networks"][name] = {}
+        return doc
+
+    def _compose_execute(self, record, identity, action, compose_file,
+                         pinned_dir, body, has_image):
+        """The compose job: argv built ONLY from module-level pins; recorded
+        through the single Executor seam and streamed via the job pipeline."""
+        pull = bool(body.get("pull"))
+        timeout_raw = body.get("timeout_s")
+        timeout_s = 120.0
+        if timeout_raw is not None:
+            if isinstance(timeout_raw, bool):
+                raise ApiError(400, "invalid_argument", "timeout_s must be an integer")
+            try:
+                timeout_s = float(int(timeout_raw))
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_argument", "timeout_s must be an integer")
+            if timeout_s <= 0:
+                raise ApiError(400, "invalid_argument", "timeout_s must be positive")
+            timeout_s = min(timeout_s, 3600.0)
+        override = None
+        if has_image:
+            override = os.path.join(
+                str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl")),
+                "override-%s.yaml" % body.get("image"),
+            )
+        argv = compose_cli_argv(
+            action=action, compose_file=compose_file, pinned_dir=pinned_dir,
+            extra_files=([override] if override else ()),
+        )
+        base_job_argv = ["docker"] + argv + (
+            ["--pull", "always"] if (action == "up" and pull) else []
+        )
+        self._record_executor_call(base_job_argv)
+
+        job_id = uuid.uuid4().hex
+        self._register_job(job_id, "compose", "running", "compose:%s" % PROJECT_PIN, identity)
+        if self._contract:
+            # contract mode: the shim echoes a deterministic line and exits 0
+            import sys as _sys
+            from .api import _CONTRACT_SHIM
+            run_argv = [_sys.executable, "-c", _CONTRACT_SHIM]
+            del _CONTRACT_SHIM
+            stdin_payload = json.dumps({
+                "argv": ["echo", "compose-%s-ok" % action],
+            }).encode("utf-8")
+            ring_out = self._ring_cls(self._ring_bytes)
+            ring_err = self._ring_cls(self._ring_bytes)
+            try:
+                sup = self._supervisor_factory(
+                    run_argv, timeout_s, ring_out, ring_err,
+                    on_exit=self._on_job_exit, job_id=job_id,
+                    stdin_payload=stdin_payload,
+                )
+                handle = sup.start()
+            except (OSError, ValueError) as exc:
+                self._registry.update(job_id, state="lost", error="spawn_failed: %r" % (exc,))
+                raise ApiError(500, "internal_error", "job spawn failed")
+            self._handles[job_id] = handle
+            self._sups[job_id] = sup
+            return Response(202, {"job_id": job_id})
+        # real mode: docker compose via the JobSupervisor like exec
+        ring_out = self._ring_cls(self._ring_bytes)
+        ring_err = self._ring_cls(self._ring_bytes)
+        try:
+            sup = self._supervisor_factory(
+                base_job_argv, timeout_s, ring_out, ring_err,
+                on_exit=self._on_job_exit, job_id=job_id,
+                stdin_payload=None,
+            )
+            handle = sup.start()
+        except (OSError, ValueError) as exc:
+            self._registry.update(job_id, state="lost", error="spawn_failed: %r" % (exc,))
+            raise ApiError(500, "internal_error", "job spawn failed")
+        self._handles[job_id] = handle
+        self._sups[job_id] = sup
+        return Response(202, {"job_id": job_id})
+
+    def _record_executor_call(self, argv):
+        """Contract-mode probe: the compose argv shape is recorded to the
+        calls file so tests assert zero-spawn-on-deny + the pinned dir."""
+        path = os.environ.get(_CALLS_ENV)
+        self._last_compose_argv = list(argv)
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps([str(t) for t in argv]) + "\n")
+        except OSError:
+            pass

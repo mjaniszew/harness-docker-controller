@@ -24,7 +24,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from dockerctl.compose_scope import (  # noqa: E402
     ACTION_ENUM,
     ComposeScopeError,
-    INVALID_COMPOSE_FILE,
     PROJECT_PIN,
     classify_action,
     validate_compose_file,

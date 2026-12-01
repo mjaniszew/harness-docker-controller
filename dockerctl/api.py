@@ -68,8 +68,13 @@ def _name_ok(container):
     return re.fullmatch(_CONTAINER_NAME_RE, container) is not None
 
 
-class Api:
+from .api_compose_confirm import ApiComposeConfirm  # noqa: E402  (P3 mixin)
+
+class Api(ApiComposeConfirm):
     """Dispatches /v1/* after the middleware gate/auth; all errors shaped."""
+
+    _ring_cls = RingBuffer      # mixin access
+
 
     def __init__(self, cfg, scope, audit, registry, supervisor_factory=None,
                  limiter=None, executor=None, reconciler=None, contract=False,
@@ -98,6 +103,7 @@ class Api:
         )
         self._handles = {}     # job_id -> JobHandle
         self._sups = {}        # job_id -> JobSupervisor
+        self._gate = None      # P3: IntentStore (lazy per state_dir)
         self._slot_lock = threading.Lock()
         self._slot_held = set()
         self._slot_owners = {}
@@ -176,6 +182,10 @@ class Api:
             return self._logs(ctx, record, identity)
         if len(parts) == 2 and parts == ["v1", "jobs"] and method == "GET":
             return self._jobs_list(ctx, record, identity)
+        if len(parts) == 2 and parts == ["v1", "compose"] and method == "POST":
+            return self._compose(ctx, record, identity)
+        if len(parts) == 2 and parts == ["v1", "confirm"] and method == "POST":
+            return self._confirm(ctx, record, identity)
         raise ApiError(404, "not_found", "no such endpoint")
 
     def _body(self, ctx):
