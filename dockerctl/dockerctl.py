@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import signal
+import time
+import socket
 import ssl
 import sys
 import threading
@@ -294,10 +296,40 @@ class _Server(ThreadingHTTPServer):
             tls_sock.settimeout(None)
             self.RequestHandlerClass(tls_sock, client_address, self)
         finally:
-            try:
-                tls_sock.close()
-            except OSError:
-                pass
+            self._lingering_close(tls_sock)
+
+    LINGER_S = 1.0
+    LINGER_MAX_BYTES = 8 << 20
+
+    def _lingering_close(self, sock):
+        """Task 06 e2e finding: an early 403/413 leaves the unread request
+        body in the kernel buffer; closing then makes the kernel send a TCP
+        RST and the client loses the response. Half-close our side, then
+        drain/discard (bounded in time and bytes) before closing."""
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            sock.settimeout(0.2)
+            deadline = time.monotonic() + self.LINGER_S
+            drained = 0
+            while time.monotonic() < deadline and drained < self.LINGER_MAX_BYTES:
+                try:
+                    data = sock.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    continue
+                except (OSError, ssl.SSLError):
+                    break
+                if not data:
+                    break
+                drained += len(data)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 class Daemon:
