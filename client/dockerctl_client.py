@@ -18,6 +18,17 @@ Pinned behaviors (plan §6 P4 rows 1-4):
   a structured ClientTimeoutError (code "timeout").
 - Unreachable daemons yield a degraded ClientResult with actionable
   guidance, never a raw exception.
+
+Task 04 (RV-10/RV-23):
+- One method per daemon route (dockerctl/routes.py is the route table; the
+  CLI subcommands and Hermes functions mirror these names).
+- TLS trust: explicit ``ca_file``, else ``<secrets_dir>/ca.crt``, else
+  ``/run/secrets/dockerctl/ca.crt``. An ``https`` base URL with no CA FAILS
+  CLOSED (ClientResult error ``no_ca``) - never a silent system-trust fallback.
+- Mutating requests (POST/DELETE) are retried ONLY when they carry an
+  ``Idempotency-Key``; route helpers send a fresh key by default (pass
+  ``idempotency_key=`` to control it). The daemon replays a repeated key
+  instead of executing twice.
 """
 
 import json
@@ -26,9 +37,13 @@ import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
 DEFAULT_SECRETS_TOKEN_PATH = "/run/secrets/dockerctl/token"
+DEFAULT_SECRETS_CA_PATH = "/run/secrets/dockerctl/ca.crt"
+_MUTATING = ("POST", "DELETE", "PUT", "PATCH")
 
 _TIMEOUT_EXCEPTIONS = (socket.timeout, TimeoutError)
 
@@ -176,29 +191,54 @@ class DockerCtlClient:
         self.backoff_s = float(backoff_s)
         self.backoff_max_s = float(backoff_max_s)
         self._ca_context = None
+        self._ca_context_file = None
 
-    def request(self, method, path, timeout_s=None):
+    def request(self, method, path, timeout_s=None, json_body=None,
+                headers=None, idempotency_key=None):
         """One bounded-retry round trip; returns ClientResult or raises
         ClientTimeoutError only when the hard deadline budget is exhausted.
-        Unreachable daemons never raise (degraded ClientResult instead)."""
+        Unreachable daemons never raise (degraded ClientResult instead).
+        POST/DELETE are retried only with an idempotency_key (RV-23)."""
+        method = str(method).upper()
         per_attempt_timeout = (self.timeout_s if timeout_s is None
                                else float(timeout_s))
-        max_attempts = self.max_retries + 1
+        retryable = method not in _MUTATING or bool(idempotency_key)
+        max_attempts = (self.max_retries + 1) if retryable else 1
         absorb_403_used = False
         retry_index = 0
         attempts = 0
+        context = None
+        if self.base_url.lower().startswith("https://"):
+            context = self._ssl_context()
+            if context is None:
+                return ClientResult(
+                    False, False, None, None,
+                    {"code": "no_ca",
+                     "message": "no CA bundle: pass ca_file, or provide "
+                                "<secrets_dir>/ca.crt or %s" % DEFAULT_SECRETS_CA_PATH},
+                    "TLS trust is never taken from the system store; mount "
+                    "the dockerctl secrets directory (token + ca.crt).", 0)
+        data = None
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
 
         while True:
             req = urllib.request.Request(
-                self.base_url + path, method=str(method).upper())
+                self.base_url + path, data=data, method=method)
             token = self._resolve_token()
             if token:
                 req.add_header("Authorization", "Bearer " + token)
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            if idempotency_key:
+                req.add_header("Idempotency-Key", str(idempotency_key))
+            for hkey, hval in (headers or {}).items():
+                req.add_header(str(hkey), str(hval))
             attempts += 1
             try:
                 with urllib.request.urlopen(
                         req, timeout=per_attempt_timeout,
-                        context=self._ssl_context()) as resp:
+                        context=context) as resp:
                     status = int(resp.status)
                     body = _parse_body(resp.read())
                 body_error = _body_error_dict(body)
@@ -271,11 +311,141 @@ class DockerCtlClient:
                                  % (detail,))},
                     _UNREACHABLE_GUIDANCE, attempts)
 
+    # ---- route helpers (one per daemon route; see dockerctl/routes.py) ----
+
+    @staticmethod
+    def _key(idempotency_key):
+        return idempotency_key or uuid.uuid4().hex
+
+    @staticmethod
+    def _q(value):
+        return urllib.parse.quote(str(value), safe="")
+
+    def _mutate(self, method, path, body, idempotency_key=None):
+        return self.request(method, path, json_body=body,
+                            idempotency_key=self._key(idempotency_key))
+
+    @staticmethod
+    def _drop_none(body):
+        return {k: v for k, v in body.items() if v is not None}
+
     def health(self):
         return self.request("GET", "/health")
 
+    def version(self):
+        return self.request("GET", "/v1/version")
+
     def jobs(self):
         return self.request("GET", "/v1/jobs")
+
+    def exec(self, argv, container, timeout_s=None, idempotency_key=None):
+        return self._mutate("POST", "/v1/exec", self._drop_none(
+            {"container": container, "argv": list(argv), "timeout_s": timeout_s}),
+            idempotency_key)
+
+    def exec_status(self, job_id):
+        return self.request("GET", "/v1/exec/%s" % self._q(job_id))
+
+    def exec_stream(self, job_id, resume_from_stdout=None, resume_from_stderr=None,
+                    timeout_s=None):
+        """NDJSON events -> ClientResult.body as a list of dicts."""
+        query = self._drop_none({"resume_from_stdout": resume_from_stdout,
+                                 "resume_from_stderr": resume_from_stderr})
+        path = "/v1/exec/%s/stream" % self._q(job_id)
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        res = self.request("GET", path, timeout_s=timeout_s)
+        if res.ok and isinstance(res.body, str):
+            events = []
+            for line in res.body.splitlines():
+                line = line.strip()
+                if line:
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        events.append({"raw": line})
+            res.body = events
+        elif res.ok and isinstance(res.body, dict):
+            res.body = [res.body]
+        return res
+
+    def exec_cancel(self, job_id, idempotency_key=None):
+        return self.request("DELETE", "/v1/exec/%s" % self._q(job_id),
+                            idempotency_key=self._key(idempotency_key))
+
+    def run(self, image, argv, ttl_s=None, network=None, env=None, workdir=None,
+            idempotency_key=None):
+        return self._mutate("POST", "/v1/run", self._drop_none(
+            {"image": image, "argv": list(argv), "ttl_s": ttl_s, "network": network,
+             "env": env, "workdir": workdir}), idempotency_key)
+
+    def logs(self, container, tail=None, since=None, follow=False, timeout_s=None):
+        query = self._drop_none({"container": container, "tail": tail, "since": since,
+                                 "follow": "1" if follow else None})
+        res = self.request("GET", "/v1/logs?" + urllib.parse.urlencode(query),
+                           timeout_s=timeout_s)
+        if follow and res.ok and isinstance(res.body, str):
+            res.body = [json.loads(l) for l in res.body.splitlines() if l.strip()]
+        return res
+
+    def compose(self, action, service=None, image=None, pull=None, compose_file=None,
+                confirmation_token=None, idempotency_key=None):
+        return self._mutate("POST", "/v1/compose", self._drop_none(
+            {"action": action, "service": service, "image": image, "pull": pull,
+             "compose_file": compose_file, "confirmation_token": confirmation_token}),
+            idempotency_key)
+
+    def confirm_redeem(self, intent_id, idempotency_key=None):
+        """Redeem a HOST-approved intent for a one-time confirmation token
+        (the agent can never approve; see RUNBOOK section M)."""
+        return self._mutate("POST", "/v1/confirm", {"intent_id": intent_id}, idempotency_key)
+
+    def containers(self):
+        return self.request("GET", "/v1/containers")
+
+    def container(self, name):
+        return self.request("GET", "/v1/containers/%s" % self._q(name))
+
+    def sandbox_create(self, image, argv=None, env=None, workdir=None, network=None,
+                       name_suffix=None, idempotency_key=None):
+        return self._mutate("POST", "/v1/containers", self._drop_none(
+            {"image": image, "argv": list(argv) if argv is not None else None, "env": env,
+             "workdir": workdir, "network": network, "name_suffix": name_suffix}),
+            idempotency_key)
+
+    def container_start(self, name, idempotency_key=None):
+        return self._mutate("POST", "/v1/containers/%s/start" % self._q(name), {},
+                            idempotency_key)
+
+    def container_stop(self, name, idempotency_key=None):
+        return self._mutate("POST", "/v1/containers/%s/stop" % self._q(name), {},
+                            idempotency_key)
+
+    def container_restart(self, name, idempotency_key=None):
+        return self._mutate("POST", "/v1/containers/%s/restart" % self._q(name), {},
+                            idempotency_key)
+
+    def container_delete(self, name, confirmation_token=None, idempotency_key=None):
+        body = self._drop_none({"confirmation_token": confirmation_token})
+        return self.request("DELETE", "/v1/containers/%s" % self._q(name),
+                            json_body=body or None,
+                            idempotency_key=self._key(idempotency_key))
+
+    def container_recreate(self, name, image=None, confirmation_token=None,
+                           idempotency_key=None):
+        return self._mutate("POST", "/v1/containers/%s/recreate" % self._q(name),
+                            self._drop_none({"image": image,
+                                             "confirmation_token": confirmation_token}),
+                            idempotency_key)
+
+    def self_restart(self, idempotency_key=None):
+        """The daemon restarts THIS container ~1 s after answering; poll
+        health() afterwards (the first call may absorb one 403)."""
+        return self._mutate("POST", "/v1/self/restart", {}, idempotency_key)
+
+    def self_update(self, image, confirmation_token=None, idempotency_key=None):
+        return self._mutate("POST", "/v1/self/update", self._drop_none(
+            {"image": image, "confirmation_token": confirmation_token}), idempotency_key)
 
     def _resolve_token(self):
         if self.token is not None:
@@ -289,10 +459,25 @@ class DockerCtlClient:
                 return token
         return _read_stripped_file(DEFAULT_SECRETS_TOKEN_PATH)
 
+    def _resolve_ca(self):
+        if self.ca_file:
+            return str(self.ca_file)
+        candidates = []
+        if self.secrets_dir:
+            candidates.append(os.path.join(str(self.secrets_dir), "ca.crt"))
+        candidates.append(DEFAULT_SECRETS_CA_PATH)
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return None
+
     def _ssl_context(self):
-        if self.ca_file and self._ca_context is None:
-            self._ca_context = ssl.create_default_context(
-                cafile=str(self.ca_file))
+        cafile = self._resolve_ca()
+        if cafile is None:
+            return None
+        if self._ca_context is None or self._ca_context_file != cafile:
+            self._ca_context = ssl.create_default_context(cafile=cafile)
+            self._ca_context_file = cafile
         return self._ca_context
 
     def _backoff(self, retry_index):

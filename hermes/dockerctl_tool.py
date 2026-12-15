@@ -15,12 +15,11 @@ Required deployment paths:
 - The daemon base URL has the shape ``https://GATEWAY-HOST:8443``.
 
 Functions (plain functions, no classes; the client is imported lazily
-inside each function body):
-
-- health(base_url=None, secrets_dir=None, token=None, ca_file=None,
-  timeout_s=None) -> dict
-- jobs(base_url=None, secrets_dir=None, token=None, ca_file=None,
-  timeout_s=None) -> dict
+inside each function body): one per client method / daemon route
+(dockerctl/routes.py), each taking the connection keywords
+``base_url, secrets_dir, token, ca_file`` plus the method's own arguments,
+and returning the ClientResult fields as a dict. ``health`` and ``jobs``
+additionally accept ``timeout_s`` (per-request deadline).
 
 No token values appear anywhere in this module or in returned dicts.
 """
@@ -72,3 +71,38 @@ def jobs(
             'status': result.status, 'body': result.body,
             'error': result.error, 'guidance': result.guidance,
             'attempts': result.attempts}
+
+
+def _result_dict(result):
+    return {'ok': result.ok, 'degraded': result.degraded,
+            'status': result.status, 'body': result.body,
+            'error': result.error, 'guidance': result.guidance,
+            'attempts': result.attempts}
+
+
+def _make_tool(method_name):
+    def tool(base_url: Optional[str] = None, secrets_dir: Optional[str] = None,
+             token: Optional[str] = None, ca_file: Optional[str] = None, **params) -> dict:
+        if base_url is None:
+            raise ValueError('base_url is required')
+        from client.dockerctl_client import DockerCtlClient
+
+        client = DockerCtlClient(base_url, secrets_dir=secrets_dir, token=token,
+                                 ca_file=ca_file)
+        return _result_dict(getattr(client, method_name)(**params))
+
+    tool.__name__ = method_name
+    tool.__doc__ = 'Thin mapping onto DockerCtlClient.%s (see its docstring).' % method_name
+    return tool
+
+
+# task 04: every daemon route (dockerctl/routes.py) as a thin function
+_METHODS = (
+    'version', 'exec', 'exec_status', 'exec_stream', 'exec_cancel', 'run', 'logs',
+    'compose', 'confirm_redeem', 'containers', 'container', 'sandbox_create',
+    'container_start', 'container_stop', 'container_restart', 'container_delete',
+    'container_recreate', 'self_restart', 'self_update',
+)
+for _name in _METHODS:
+    globals()[_name] = _make_tool(_name)
+del _name

@@ -44,7 +44,7 @@ def capture(monkeypatch):
 
 def test_request_sends_json_body(capture):
     mod, seen = capture
-    c = mod.DockerCtlClient("https://gw:8443", token="t" * 64)
+    c = mod.DockerCtlClient("http://gw:8443", token="t" * 64)  # task 04: https needs a CA
     res = c.request("POST", "/v1/exec", json_body={"container": "bob-the-agent", "argv": ["true"]})
     assert res.ok
     assert json.loads(seen[0]["data"]) == {"container": "bob-the-agent", "argv": ["true"]}
@@ -52,7 +52,7 @@ def test_request_sends_json_body(capture):
 
 def test_exec_helper_posts_v1_exec(capture):
     mod, seen = capture
-    c = mod.DockerCtlClient("https://gw:8443", token="t" * 64)
+    c = mod.DockerCtlClient("http://gw:8443", token="t" * 64)  # task 04: https needs a CA
     res = c.exec(["echo", "hi"], container="bob-the-agent")
     assert res.ok
     assert seen[0]["method"] == "POST" and seen[0]["url"].endswith("/v1/exec")

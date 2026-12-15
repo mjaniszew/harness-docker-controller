@@ -1,6 +1,7 @@
 """v1 API handlers: exec/run/logs/jobs + streams (stdlib only)."""
 
 import datetime
+import hashlib
 import json
 import math
 import re
@@ -213,6 +214,8 @@ class Api(ApiContainers, ApiComposeConfirm):
         # synchronously, for deterministic tests. It changes no argv and
         # enables no fake (task 08, RV-20).
         self._contract = bool(contract)
+        self._idem = {}
+        self._idem_lock = threading.Lock()
         self._adoption_slots = adoption_slots
         self._argv_rules = argv_rules if argv_rules is not None else getattr(
             cfg, "argv_rules", None
@@ -242,7 +245,66 @@ class Api(ApiContainers, ApiComposeConfirm):
     def registry(self):
         return self._registry
 
+    # ---- task 04 (RV-23): Idempotency-Key replay for mutating requests ----
+    _IDEM_TTL_S = 600.0
+    _IDEM_MAX = 4096
+    _IDEM_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
     def serve(self, ctx, record, identity):
+        method = str(getattr(ctx, "method", "") or "").upper()
+        key = (getattr(ctx, "headers", None) or {}).get("idempotency-key")
+        if key is None or method not in ("POST", "DELETE"):
+            return self._serve_once(ctx, record, identity)
+        if not self._IDEM_KEY_RE.fullmatch(str(key)):
+            record["outcome"] = record["error_code"] = "invalid_argument"
+            return Response(400, {"error": {"code": "invalid_argument",
+                                            "message": "Idempotency-Key must match [A-Za-z0-9._:-]{1,128}",
+                                            "fields": {}}})
+        fingerprint = hashlib.sha256(
+            ("%s %s\n" % (method, getattr(ctx, "path", ""))).encode("utf-8")
+            + (getattr(ctx, "body", None) or b"")).hexdigest()
+        slot = (identity, str(key))
+        with self._idem_lock:
+            now = time.monotonic()
+            for k in [k for k, v in self._idem.items() if v["expires"] <= now]:
+                del self._idem[k]
+            entry = self._idem.get(slot)
+            if entry is not None:
+                if entry["fingerprint"] != fingerprint:
+                    reason = "different_request"
+                elif entry["state"] == "pending":
+                    reason = "in_flight"
+                else:
+                    record["outcome"] = "ok"
+                    record["idempotent_replay"] = True
+                    return Response(entry["status"], json.loads(entry["json"]),
+                                    headers=dict(entry["headers"], **{"Idempotent-Replay": "true"}))
+                record["outcome"] = record["error_code"] = "idempotency_conflict"
+                return Response(409, {"error": {
+                    "code": "idempotency_conflict",
+                    "message": "Idempotency-Key already used for a different or in-flight request",
+                    "fields": {"reason": reason}}})
+            if len(self._idem) >= self._IDEM_MAX:
+                oldest = min(self._idem, key=lambda k: self._idem[k]["expires"])
+                del self._idem[oldest]
+            self._idem[slot] = {"state": "pending", "fingerprint": fingerprint,
+                                "expires": now + self._IDEM_TTL_S}
+        resp = None
+        try:
+            resp = self._serve_once(ctx, record, identity)
+            return resp
+        finally:
+            with self._idem_lock:
+                if resp is not None and 200 <= resp.status < 300 and resp.json is not None:
+                    # only side-effecting (2xx) responses are replayed
+                    self._idem[slot] = {"state": "done", "fingerprint": fingerprint,
+                                        "status": resp.status, "json": json.dumps(resp.json),
+                                        "headers": dict(resp.headers or {}),
+                                        "expires": time.monotonic() + self._IDEM_TTL_S}
+                else:
+                    self._idem.pop(slot, None)
+
+    def _serve_once(self, ctx, record, identity):
         try:
             resp = self._dispatch(ctx, record, identity)
         except ApiError as exc:

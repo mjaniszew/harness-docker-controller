@@ -61,10 +61,72 @@ def _build_parser():
     parser.add_argument(
         "--per-request-timeout-s", type=float, default=None,
         help="optional per-request deadline override passed to request()")
-    subparsers = parser.add_subparsers(dest="command", metavar="{health,jobs}")
-    subparsers.add_parser("health", help="GET /health: daemon liveness")
-    subparsers.add_parser("jobs", help="GET /v1/jobs: in-flight job registry")
+    parser.add_argument(
+        "--idempotency-key", default=None,
+        help="Idempotency-Key for mutating subcommands (default: a fresh key "
+             "per invocation; reuse one to make a retried call replay-safe)")
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+    for name, (helptext, positionals, options) in _SPEC.items():
+        sub = subparsers.add_parser(name, help=helptext)
+        for pos in positionals:
+            if pos == "argv":
+                sub.add_argument("argv", nargs=argparse.REMAINDER,
+                                 help="command argv (put it after --)")
+            else:
+                sub.add_argument(pos)
+        for opt, kind in options.items():
+            flag = "--" + opt.replace("_", "-")
+            if kind == "flag":
+                sub.add_argument(flag, dest=opt, action="store_true")
+            elif kind == "int":
+                sub.add_argument(flag, dest=opt, type=int, default=None)
+            elif kind == "json":
+                sub.add_argument(flag, dest=opt, type=json.loads, default=None,
+                                 help="JSON value")
+            else:
+                sub.add_argument(flag, dest=opt, default=None)
     return parser
+
+
+# subcommand -> (help, positionals, options). The client method is the
+# subcommand with dashes -> underscores (dockerctl/routes.py route table).
+_SPEC = {
+    "health": ("GET /health: daemon liveness", [], {}),
+    "version": ("GET /v1/version", [], {}),
+    "jobs": ("GET /v1/jobs: your in-flight jobs", [], {}),
+    "exec": ("POST /v1/exec: run argv in a container (job)", ["container", "argv"],
+             {"timeout_s": "int"}),
+    "exec-status": ("GET /v1/exec/{id}", ["job_id"], {}),
+    "exec-stream": ("GET /v1/exec/{id}/stream: NDJSON events", ["job_id"],
+                    {"resume_from_stdout": "int", "resume_from_stderr": "int"}),
+    "exec-cancel": ("DELETE /v1/exec/{id}", ["job_id"], {}),
+    "run": ("POST /v1/run: ephemeral container in an operable network", ["image", "argv"],
+            {"ttl_s": "int", "network": "str", "env": "json", "workdir": "str"}),
+    "logs": ("GET /v1/logs", ["container"],
+             {"tail": "int", "since": "str", "follow": "flag"}),
+    "compose": ("POST /v1/compose (pinned project)", ["action"],
+                {"service": "str", "image": "str", "pull": "flag", "compose_file": "str",
+                 "confirmation_token": "str"}),
+    "confirm-redeem": ("POST /v1/confirm: redeem a HOST-approved intent", ["intent_id"], {}),
+    "containers": ("GET /v1/containers", [], {}),
+    "container": ("GET /v1/containers/{name}", ["name"], {}),
+    "sandbox-create": ("POST /v1/containers: create+start a sandbox", ["image"],
+                       {"argv": "json", "env": "json", "workdir": "str", "network": "str",
+                        "name_suffix": "str"}),
+    "container-start": ("POST /v1/containers/{name}/start", ["name"], {}),
+    "container-stop": ("POST /v1/containers/{name}/stop", ["name"], {}),
+    "container-restart": ("POST /v1/containers/{name}/restart", ["name"], {}),
+    "container-delete": ("DELETE /v1/containers/{name}", ["name"],
+                         {"confirmation_token": "str"}),
+    "container-recreate": ("POST /v1/containers/{name}/recreate", ["name"],
+                           {"image": "str", "confirmation_token": "str"}),
+    "self-restart": ("POST /v1/self/restart: restart THIS container", [], {}),
+    "self-update": ("POST /v1/self/update (host approval required)", ["image"],
+                    {"confirmation_token": "str"}),
+}
+_MUTATING = {"exec", "exec-cancel", "run", "compose", "confirm-redeem", "sandbox-create",
+             "container-start", "container-stop", "container-restart", "container-delete",
+             "container-recreate", "self-restart", "self-update"}
 
 
 def _client_kwargs(args):
@@ -85,11 +147,32 @@ def _emit_json(stream, payload):
     stream.flush()
 
 
+def _call(client, args):
+    name = args.command
+    _help, positionals, options = _SPEC[name]
+    params = {}
+    for pos in positionals:
+        value = getattr(args, pos)
+        if pos == "argv":
+            value = [tok for tok in value if tok != "--"] if value else value
+        params[pos] = value
+    for opt in options:
+        value = getattr(args, opt, None)
+        if value not in (None, False):
+            params[opt] = value
+    if name in _MUTATING and args.idempotency_key:
+        params["idempotency_key"] = args.idempotency_key
+    if name in ("health", "jobs") and args.per_request_timeout_s is not None:
+        path = "/health" if name == "health" else "/v1/jobs"
+        return client.request("GET", path, timeout_s=args.per_request_timeout_s)
+    return getattr(client, name.replace("-", "_"))(**params)
+
+
 def main(argv=None):
     parser = _build_parser()
     args = parser.parse_args(argv)
     if not args.command:
-        parser.error("a subcommand is required (health|jobs)")
+        parser.error("a subcommand is required (see --help)")
     if not (args.base_url and args.base_url.strip()):
         parser.error("--base-url is required when env DOCKERCTL_BASE_URL is "
                      "unset")
@@ -101,14 +184,8 @@ def main(argv=None):
         ca_file=args.ca_file,
         **_client_kwargs(args))
 
-    path = "/health" if args.command == "health" else "/v1/jobs"
     try:
-        if args.per_request_timeout_s is None:
-            result = (client.health() if args.command == "health"
-                      else client.jobs())
-        else:
-            result = client.request("GET", path,
-                                    timeout_s=args.per_request_timeout_s)
+        result = _call(client, args)
     except ClientTimeoutError:
         _emit_json(sys.stderr, {"error": {"code": "timeout"},
                                 "guidance": ""})

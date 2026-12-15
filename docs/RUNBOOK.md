@@ -438,6 +438,7 @@ misses a code.
 | `self_target_required` | 403 | the caller's container could not be resolved from its peer IP |
 | `not_compose_service` | 403 | container/service is not part of the pinned compose project |
 | `not_found` | 404 | unknown route or job (or another identity's job) |
+| `idempotency_conflict` | 409 | Idempotency-Key reused for a different (or in-flight) request |
 | `buffer_lost` | 410 | requested stream offset already evicted; fields.frontier |
 | `body_too_large` | 413 | request body exceeds [server] max_body_bytes (nothing was read) |
 | `too_many_streams` | 429 | [limits] max_streams concurrent streams already open |

@@ -30,12 +30,14 @@ def test_gate_intent_pending(tmp_path):
     assert rec["intent_id"]
     assert rec["status"] == "pending_approval"
     assert rec["expires_at"] > 1000.0
-    read = st.get_intent(rec["intent_id"])
+    # deterministic read time (task 04 fix: get_intent() folds expiry against
+    # the store clock; with time.monotonic the result depended on host uptime)
+    read = st.get_intent(rec["intent_id"], now=1001.0)
     assert read["status"] == "pending_approval"
     # intent persisted host-side (the store survives object disposal): a NEW
     # store instance over the same directory reads the same record
     st2 = IntentStore(str(tmp_path / "confirm"), clock=time.monotonic, ttl_s=600.0)
-    assert st2.get_intent(rec["intent_id"])["status"] == "pending_approval"
+    assert st2.get_intent(rec["intent_id"], now=1001.0)["status"] == "pending_approval"
 
 
 def test_gate_approve_issues_token(tmp_path):
