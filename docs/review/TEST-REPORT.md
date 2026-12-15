@@ -293,3 +293,40 @@ Real Docker e2e: **47/47 PASS**.
 | 18 | `Content-Length` 2 MiB → 413 `body_too_large`; `abc` → 400; a 1 MiB+1 body actually sent → 413 delivered; daemon healthy |
 | 18b | outsider 100 KiB POST → 403 `source_network_denied` (delivered) |
 | 19 | `/v1/run` sleeper, then `docker restart dctl-e2e-daemon` → `reconcile_completed {adopted: 1, reaped: 0, skipped: 0}`; the run container is still present (adopted), then removed by the host |
+
+## 11. Task 05: packaging, installer, watchdog, log rotation (2026-12-15)
+
+RED (`--runxfail`, before implementing): 12 failed.
+- RV-04 ×2: no `AF_UNIX`, no writable HOME.
+- RV-05 ×3: SAN lost a gateway, polluted ext file, encrypted key.
+- RV-06 ×4: code, watchdog, helper and `ca.crt` not deployed.
+- RV-11 ×2: read-only state dir; sticky in-flight flag.
+- RV-28 ×1: no logrotate.
+
+Adding the fake-root install, idempotency, dry-run and watchdog tests gave 17 failing tests in the RED commit.
+
+GREEN (throwaway container): **414 passed, 0 failed**, 3 skipped, 6 xfailed (tasks 04/09 only); 0 docker calls under the logging shim.
+
+**Real proof on systemd** (`tests/e2e/install_systemd.sh`, transcript `docs/review/e2e/20-install-systemd.log`):
+- **Topology:** a throwaway privileged `debian:trixie` container booting systemd 257 with `--network host` and the engine socket mounted. Kernel- and VM-wide units are masked. Nothing is installed on the Mac.
+- **Result:** 15/15 PASS.
+  - dry-run writes nothing
+  - install rc 0
+  - `dockerctl` active (NRestarts 0)
+  - `daemon_started` listener on the gateway `172.21.0.1:8443` only
+  - ini has no secrets
+  - member `/health` 200 with CA-verified TLS
+  - `/v1/version` 200 with the installed token
+  - outsider 403 `source_network_denied`
+  - watchdog tick writes its state; timer active
+  - `dockerctl-confirm list` exits 0
+  - `logrotate -d` clean
+  - re-run idempotent (CA, key, token and ini checksums unchanged)
+  - `/health` 200 after the re-run
+  - **state ownership after a restart matches the installer**: `ca/` `root:root 0700`, `ca.key` `root:root 0600`, state root and `tokens/` `root:dockerctl 0750`
+
+**Bug found by this proof (fixed with TDD):** `StateDirectory=dockerctl` in the unit made systemd chown `/var/lib/dockerctl`, including `ca/ca.key`, to the daemon user and set it to 0755 on every start. The network-facing daemon could then read the CA key and mint trusted certs.
+- RED: two static and fake-root tests.
+- Fix: no `StateDirectory`. The installer re-asserts the layout, and the daemon user owns only `audit/`, `confirm/`, `compose/`, `.docker/` and a pre-created `last-good.jsonl`.
+
+Observation (documented, unchanged): a container that joins an accept_from network can be denied for up to `cache_refresh_s` (15 s), because the on-miss membership refresh is rate-limited. This is the existing RUNBOOK §C behaviour.

@@ -266,3 +266,30 @@ E2E: 05 strengthened; new 17 (idle-socket stall), 18/18b (body bounds), 19 (reco
 Docs: RUNBOOK §Q, §O codes, example ini, OVERVIEW pointer.
 
 Known limitation (documented in §Q): an adopted `/v1/run` container loses its capture/TTL epilogue after a daemon restart; it stays until removed on the host.
+
+## Task 05: packaging, installer, watchdog, log rotation (RV-04, RV-05, RV-06, RV-11, RV-28), 2026-12-15
+
+Changed:
+- `packaging/dockerctl.service.template`: `AF_UNIX`, `HOME`/`DOCKER_CONFIG` under the state dir, **no `StateDirectory`** (it re-owned the CA key).
+- `install.sh` rewritten:
+  - Bash strict, idempotent, and dry-run writes nothing.
+  - `PREFIX` fake root and `DOCKERCTL_*` deployment knobs; `--force-config`, `--no-enable`.
+  - Every gateway SAN; `-noenc` (falling back to `-nodes`); SKI/AKI for strict verify.
+  - Reusable functions for task 09 (`DOCKERCTL_INSTALL_LIB=1`).
+  - Deploys the code, units, watchdog, confirm wrapper, `watchdog.env`, logrotate and `tokens/ca.crt`; renders the ini once.
+  - Root-only CA, plus pre-created daemon-writable paths.
+- `packaging/dockerctl-watchdog.sh`:
+  - Only the last in-flight record counts.
+  - Configurable service and container; recreates with `--no-deps --force-recreate <service>`.
+  - No `:latest` fallback (incident instead).
+  - Portable time parsing.
+- `packaging/dockerctl-watchdog.service.template`: `ReadWritePaths` + `EnvironmentFile`.
+- `config/logrotate.dockerctl` (new).
+
+Tests:
+- RV-04/05/06/11/28 markers removed.
+- New `tests/review/test_rv_06_install_fakeroot.py`, watchdog recreate/no-image tests, ownership tests.
+
+E2E: new `tests/e2e/install_systemd.sh` (real systemd proof, 15 checks).
+
+Docs: RUNBOOK §A (install), §E (watchdog), §G (uninstall inventory), §H (rotation); the OVERVIEW logrotate gap is removed.

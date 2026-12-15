@@ -138,3 +138,62 @@ It then writes `99-cleanup.log` as proof.
   scenario 19 re-runs the same command.
 - No `allow_loopback` fallback was needed. The host-networked daemon bound the
   bridge gateway IP on Docker Desktop.
+
+## Installer under systemd (`install_systemd.sh`, task 05 DoD 8)
+
+    bash tests/e2e/install_systemd.sh   # ~70 s; evidence: docs/review/e2e/20-install-systemd.log
+
+This test runs the real `install.sh` on a systemd host and checks the units it
+installs. `run_e2e.sh` deletes every `*.log` in `docs/review/e2e/`, including
+`20-install-systemd.log`, so run this test after `run_e2e.sh`.
+
+- **Host**: `dctl-sysd-host` is a throwaway container booted with
+  `/sbin/init`. It runs with `--privileged --cgroupns=host`, mounts
+  `/sys/fs/cgroup` read-write, uses tmpfs for `/run` and `/run/lock`, runs with
+  `--network host` (the Docker Desktop VM namespace, which holds the bridge
+  gateway IPs), and mounts the engine socket. Its image `dctl-sysd-host:local`
+  is made with `docker run` + `apt-get` + `docker commit`, so nothing is built.
+  It contains Debian trixie with systemd, python3, openssl, logrotate and the
+  static `docker` CLI from `docker:cli`.
+- **Masked units**: units that act on kernel-global or VM-global state are
+  masked in that image, because the container is privileged and uses the host
+  network namespace. These are sysctl, binfmt, modules-load, udev, networkd,
+  resolved, timesyncd, getty and the kernel pseudo-fs mounts.
+- **`docker` group**: the harness creates a `docker` group with the socket's
+  GID before it installs, just as a docker host would have one. On Docker
+  Desktop the socket is `root:root 0660`, so that GID is 0. This only happens
+  in the harness. On a Linux host, `docker` is a dedicated group.
+- **Install**: the repo files (`install.sh`, `dockerctl/`, `packaging/`,
+  `config/`, `confirm_helper.py`) are copied to `/root/src`. The installer runs
+  with `DOCKERCTL_ACCEPT_FROM=dctl-sysd-net`,
+  `DOCKERCTL_AGENT_SERVICE=dctl-sysd-agent` and
+  `DOCKERCTL_COMPOSE_DIR=/opt/data/projects/dctl-sysd-agent`. The agent is
+  never `bob-the-agent`: the watchdog inspects this name, and the real
+  container must not be touched.
+- **Clients**: `dctl-sysd-client` runs on `dctl-sysd-net` and
+  `dctl-sysd-outsider` runs on `dctl-sysd-other`. Both use `python:3.13-slim`
+  and are started before the install, like an agent that is already running.
+  The daemon refreshes membership after a cache miss at most once every
+  `cache_refresh_s` (15 s). A container that joins within 15 s of the last
+  refresh therefore gets `403 source_network_denied` until the next refresh.
+
+| check | expected |
+|---|---|
+| `dry_run` | `install.sh --dry-run` exits 0. `find -newer` shows no file changed, and no artifact or `dockerctl` user exists |
+| `install` | `install.sh` exits 0, including `systemctl enable --now` |
+| `service_active` / `daemon_started` | `systemctl is-active dockerctl` is `active` with `NRestarts=0`. The journal has `daemon_started` with the gateway IP and port 8443 |
+| `ini_no_token` | the rendered `/etc/dockerctl/dockerctl.ini` has no 64-hex secret |
+| `health_member` / `version_token` | from the member, with the published `tokens/ca.crt` and IP-SAN verification: `GET /health` returns 200, and `GET /v1/version` with the installed token returns 200 |
+| `outsider_denied` | from the other network, both routes return 403 `source_network_denied` |
+| `watchdog_tick` / `watchdog_timer` | `systemctl start dockerctl-watchdog.service` exits 0 and logs an NDJSON event (`inspect_failed`: there is no agent container). `watchdog/` and `watchdog.lock` exist, and the timer is active |
+| `confirm_list` | `dockerctl-confirm list` exits 0 |
+| `logrotate_parse` | `logrotate -d /etc/logrotate.d/dockerctl` reports no errors |
+| `idempotent` / `health_after_rerun` | a second `install.sh` exits 0. The sha256 of the CA cert, CA key, token, published CA and ini are unchanged, and `/health` still returns 200 |
+| `state_ownership` | after `systemctl restart dockerctl`, ownership and modes still match what `install.sh` intends (`/var/lib/dockerctl` is `root:dockerctl 0750`, `ca/` and `ca.key` belong to root, and `server.key` and `token` are `root:dockerctl 0640`) |
+
+Product failures are recorded as `RESULT <check> FAIL` lines; the script exits
+non-zero only on harness errors. The EXIT trap removes the `dctl-sysd-*`
+containers and networks, the `dctl-sysd-host:local` image, the temp dir, and
+any image the run pulled (`debian:trixie` and `docker:cli` unless they were
+already there). It then appends the filtered `docker ps -a`, `network ls` and
+`images` output to the log as proof.
