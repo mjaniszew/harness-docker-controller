@@ -85,5 +85,9 @@ with `"return"` it returns the approve command for you to relay.
 ## Safety notes
 
 - Every mutating call carries an `Idempotency-Key`. Pass `--idempotency-key <k>`
-  to make a retry safe: the controller replays instead of running twice.
+  (anywhere before `--`) to make a retry safe: the controller replays instead of
+  running twice.
+- The `exec` and `run` responses carry `body.job_id`. Read the result with
+  `$DCTL exec-stream <job_id>`: stdout/stderr events, then `{"exit_code": N}`.
+  It waits until the command finishes.
 - Containers you create are labelled as yours. Remove them when you're done.

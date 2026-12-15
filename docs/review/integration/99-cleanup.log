@@ -1,0 +1,18 @@
+# cleanup verification at 2026-12-15T21:45:06Z (pytest rc=0, script rc=0)
+# images pulled by this script (removed):  docker:cli
+
+$ docker ps -a --filter name=dctl-it- --filter name=dockerctl-run- --filter name=dockerctl-sbx-
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+
+$ docker network ls --filter name=dctl-it-
+NETWORK ID   NAME      DRIVER    SCOPE
+
+$ docker images --filter reference='dctl-it-*' --filter reference='docker:cli'
+WARNING: This output is designed for human readability. For machine-readable output, please use --format.
+IMAGE   ID             DISK USAGE   CONTENT SIZE   EXTRA
+
+$ docker volume ls --filter name=dctl-it-
+DRIVER    VOLUME NAME
+
+$ ls -d /private/tmp/dctl-it.z4g4ii
+ls: /private/tmp/dctl-it.z4g4ii: No such file or directory

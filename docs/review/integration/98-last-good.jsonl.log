@@ -1,0 +1,4 @@
+{"inflight":true,"ts":"2026-12-15T21:44:12.551689+00:00"}
+{"tag":"dctl-it-agent:v1","digest":"sha256:16cac618e2b50446cd1b65a0d5f7e6e97573245d8d1a58882b97a82e0e02cbbd","ts":1797371052.552403,"event":"update-started"}
+{"tag":"dctl-it-agent:last-good","digest":"sha256:16cac618e2b50446cd1b65a0d5f7e6e97573245d8d1a58882b97a82e0e02cbbd","ts":1797371065.388953,"event":"rollback"}
+{"inflight":false,"ts":"2026-12-15T21:44:25.390213+00:00"}
