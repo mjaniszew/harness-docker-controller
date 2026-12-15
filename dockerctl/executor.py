@@ -87,12 +87,11 @@ class DockerExecutor:
     DEFAULT_TTL_CAP = 3600
     RUNNER_MAX_SLICE_S = 5.0
 
-    def __init__(self, runner=None, argv_allowlist=None, contract=False,
+    def __init__(self, runner=None, argv_allowlist=None,
                  ttl_cap_s=None, clock=time.monotonic, membership_recheck=None,
                  runner_max_slice_s=None):
         self._runner = runner if runner is not None else real_docker_runner
         self._allow = set(argv_allowlist or [])
-        self._contract = bool(contract)
         self._ttl_cap = int(ttl_cap_s) if ttl_cap_s is not None else self.DEFAULT_TTL_CAP
         self._clock = clock if clock is not None else time.monotonic
         self._recheck = membership_recheck
@@ -111,15 +110,16 @@ class DockerExecutor:
         self._lock = threading.Lock()
 
     @property
-    def contract(self):
-        return self._contract
-
-    @property
     def argv_allowlist(self):
         return sorted(self._allow)
 
-    def add_allow(self, repo):
-        self._allow.add(str(repo))
+    def record_job(self, argv):
+        """Record a long-running job argv (compose) through the seam and
+        return the full command for the job supervisor to spawn."""
+        argv = [str(tok) for tok in argv]
+        with self._lock:
+            self.calls.append(list(argv))
+        return ["docker", *argv]
 
     def _run(self, argv, timeout_s=None):
         """Recorded + delegated docker subcommand (recorded BEFORE delegating).
@@ -182,26 +182,11 @@ class DockerExecutor:
 
     # ---- argv builders (recorded + delegated thin wrappers) ----
 
-    def exec_argv(self, container, argv):
-        return ["exec", str(container), *[str(tok) for tok in argv]]
-
     def remove(self, cid):
         return self._run(["rm", "-f", str(cid)])
 
     def logs_argv(self, container, tail):
         return ["logs", "--tail", str(int(tail)), str(container)]
-
-    def ps_by_label(self, owner):
-        return [
-            "ps",
-            "--filter",
-            "label=dockerctl.owner=%s" % owner,
-            "--format",
-            "{{json .}}",
-        ]
-
-    def inspect(self, target):
-        return ["inspect", str(target)]
 
     # ---- container lifecycle building blocks (task 02; reused by task 03) ----
 

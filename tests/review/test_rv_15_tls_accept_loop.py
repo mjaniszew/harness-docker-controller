@@ -44,8 +44,10 @@ def daemon(cert):
     d._cfg = SimpleNamespace(
         server=SimpleNamespace(listen_port=0, cert_file=cert[0], key_file=cert[1]),
         networks=SimpleNamespace(cache_refresh_s=3600),
+        auth=SimpleNamespace(reload_s=3600),  # task 08: [auth] reload_s
     )
-    d._contract = False
+    d._peer_override_header = None  # task 08: replaces the removed _contract flag
+    d._test_seams = False
     d._stop_event = threading.Event()
     d._servers = []
     d._listeners = ["127.0.0.1"]

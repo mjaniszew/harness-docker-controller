@@ -18,82 +18,32 @@ from . import __version__
 from .api import Api
 from .audit import AuditWriter, utc_ts
 from .auth import CredentialError, CredentialStore
-from .config import ArgvRules, ConfigError, build_argv_rules, load_config
+from .config import ArgvRules, ConfigError, load_config
 from .executor import DockerExecutor, ScopeDenied, real_docker_runner
 from .jobs import AdoptionSlots, JobRegistry, JobSupervisor, Reconciler
 from .middleware import Middleware, RateLimiter, RequestContext, Response
 from .networkscope import NetworkInspectFailed, NetworkScope
 
-_CONTRACT_ENV = "DOCKERCTL_FAKE_NET"
-_CONTRACT_STATE_ENV = "DOCKERCTL_FAKE_NET_STATE"
-_SUP_PROBE_ENV = "DOCKERCTL_CONTRACT_SUP_PROBE"
-
-# Contract-mode create-argv probe surface (item 1): every create argv the
-# FakeNetRunner serves is recorded process-locally AND persisted into the
-# fake-net state file so a test process can read them; _fake_net_create_records()
-# below is the read-only accessor. This is a fixture surface, NOT an audit
-# record (no bearer/token values are ever recorded here).
-_FAKE_NET_CREATE_RECORDS = []
-_FAKE_NET_CREATE_LOCK = threading.Lock()
+# Task 08 (RV-20): production has NO contract/test mode. Test fakes live in
+# tests/fakes.py and are injected through Daemon(...) parameters by the
+# test-only launcher tests/contract/contract_daemon.py. A production boot with
+# any variable under these prefixes set is refused (exit 2), so a stray test
+# hook can never silently weaken a real daemon.
+_REFUSED_ENV_PREFIXES = ("DOCKERCTL_FAKE_", "DOCKERCTL_COMPOSE_", "DOCKERCTL_CONTRACT_")
 
 
-def _fake_net_create_records():
-    """Read-only view of the recorded create argvs (entries = argv lists
-    starting with 'create', carrying --network and its value)."""
-    records = []
-    seen = set()
-    path = os.environ.get(_CONTRACT_STATE_ENV)
-    if path:
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                stored = json.load(fh).get("create_records") or []
-        except (OSError, ValueError):
-            stored = []
-        for entry in stored:
-            item = [str(tok) for tok in entry]
-            key = item[0] + "\x00" + "\x00".join(item)
-            if key not in seen:
-                seen.add(key)
-                records.append(item)
-    with _FAKE_NET_CREATE_LOCK:
-        for entry in _FAKE_NET_CREATE_RECORDS:
-            item = [str(tok) for tok in entry]
-            key = item[0] + "\x00" + "\x00".join(item)
-            if key not in seen:
-                seen.add(key)
-                records.append(item)
-    return records
+def refused_test_env(environ=None):
+    environ = os.environ if environ is None else environ
+    return sorted(k for k in environ if k.startswith(_REFUSED_ENV_PREFIXES))
 
 
-def _make_sup_probe_factory(state_dir):
-    """Contract-mode supervisor-factory wrapper (item 3, env
-    DOCKERCTL_CONTRACT_SUP_PROBE=1): every invocation appends ONE probe row
-    {"ts","argv","job_id"} to <state_dir>/sup_probe.jsonl BEFORE constructing
-    the real JobSupervisor with the exact argv it received
-    (record-even-if-construction-fails; construction errors propagate)."""
-    probe_path = os.path.join(state_dir, "sup_probe.jsonl")
-    probe_lock = threading.Lock()
-
-    def factory(argv, timeout_s, ring_out, ring_err, on_exit=None, job_id=None,
-                stdin_payload=None):
-        row = {"ts": utc_ts(), "argv": list(argv), "job_id": job_id}
-        with probe_lock:
-            try:
-                with open(probe_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row, separators=(",", ":"), default=str) + "\n")
-            except Exception:
-                pass
-        return JobSupervisor(
-            argv,
-            timeout_s,
-            ring_out,
-            ring_err,
-            on_exit=on_exit,
-            job_id=job_id,
-            stdin_payload=stdin_payload,
-        )
-
-    return factory
+def effective_peer(server, headers, peer):
+    """The socket peer, unless the server was explicitly built with a
+    peer-override header name (test launcher only; None in production)."""
+    name = getattr(server, "peer_override_header", None)
+    if name:
+        return headers.get(str(name).lower()) or peer
+    return peer
 
 
 def _stderr_event(event, **fields):
@@ -119,109 +69,6 @@ class _AuditLogHandler(logging.Handler):
             self._audit.log(record.levelname.lower(), record.getMessage(), logger=record.name)
         except Exception:
             pass
-
-
-class FakeNetRunner:
-    """Contract-mode runner: serves docker-like inspect payloads from a state file.
-
-    Returns 3-tuples (rc, stdout, stderr); every served `create` argv is
-    recorded into the module-level probe surface (see _fake_net_create_records).
-    """
-
-    def __init__(self, state_path):
-        self._state_path = state_path
-
-    def _record_create(self, argv):
-        with _FAKE_NET_CREATE_LOCK:
-            _FAKE_NET_CREATE_RECORDS.append([str(tok) for tok in argv])
-            if not self._state_path:
-                return
-            try:
-                with open(self._state_path, "r", encoding="utf-8") as fh:
-                    state = json.load(fh)
-            except (OSError, ValueError):
-                state = {}
-            if not isinstance(state, dict):
-                state = {}
-            records = [list(r) for r in (state.get("create_records") or [])]
-            rec = [str(tok) for tok in argv]
-            if rec not in records:
-                records.append(rec)
-            state["create_records"] = records
-            try:
-                with open(self._state_path, "w", encoding="utf-8") as fh:
-                    json.dump(state, fh)
-            except (OSError, ValueError):
-                pass
-
-    def __call__(self, argv):
-        state = {}
-        if self._state_path:
-            try:
-                with open(self._state_path, "r", encoding="utf-8") as fh:
-                    state = json.load(fh)
-            except (OSError, ValueError) as exc:
-                return (1, "fake: cannot load state: %s" % exc, "")
-        networks = state.get("networks") or {}
-        if argv[:2] == ["network", "inspect"]:
-            name = argv[-1]
-            net = networks.get(name)
-            if not isinstance(net, dict):
-                return (1, "fake: no such network: %s" % name, "")
-            containers = {}
-            for ip, entry in (net.get("containers") or {}).items():
-                cid = (entry or {}).get("id") or ip
-                containers[cid] = {
-                    "Name": (entry or {}).get("name"),
-                    "IPv4Address": ip + "/16",
-                }
-            payload = {
-                "Name": name,
-                "IPAM": {"Config": [{"Gateway": net.get("gateway")}]},
-                "Containers": containers,
-            }
-            return (0, json.dumps([payload]), "")
-        if argv[:1] == ["inspect"] and "-f" in argv:
-            # task 02: State.StartedAt probe after wait (contract: started)
-            return (0, "2026-01-01T00:00:00Z\n", "")
-        if argv[:1] == ["start"]:
-            # task 02: create -> start; contract containers always start
-            return (0, "", "")
-        if argv[:1] == ["inspect"]:
-            target = argv[-1]
-            nets = {}
-            for name, net in networks.items():
-                for entry in (net.get("containers") or {}).values():
-                    if (entry or {}).get("name") == target:
-                        nets[name] = {}
-            if not nets:
-                return (1, "fake: no such object: %s" % target, "")
-            return (0, json.dumps([{"NetworkSettings": {"Networks": nets}}]), "")
-        if argv[:1] == ["create"]:
-            # create --network N --label ... --name NAME <image> *argv
-            self._record_create(argv)
-            try:
-                idx = argv.index("--name")
-                name = argv[idx + 1]
-            except (ValueError, IndexError):
-                name = "dockerctl-run-unknown"
-            return (0, "ctr-%s\n" % name, "")
-        if argv[:1] == ["wait"]:
-            return (0, "0\n", "")
-        if argv[:1] == ["rm"]:
-            return (0, "", "")
-        if argv[:1] == ["kill"]:
-            # M2 run-cancel companion branch: kill is a no-op success here
-            return (0, "", "")
-        if argv[:1] == ["logs"]:
-            # logs --tail N <container>; canned lines from the state 'logs' key
-            name = argv[-1]
-            lines = state.get("logs", {}).get(name) or []
-            return (0, "\n".join(str(ln) for ln in lines), "")
-        if argv[:1] == ["ps"]:
-            # docker ps --format {{json .}} rows come from the 'ps' state key
-            return (0, json.dumps(state.get("ps", [])), "")
-        return (1, "fake: unsupported argv: %r" % (argv,), "")
 
 
 def _parse_bearer(raw):
@@ -302,11 +149,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             k: v[0]
             for k, v in urlparse.parse_qs(split.query, keep_blank_values=True).items()
         }
-        peer = self.client_address[0]
-        if self.server.contract_mode:
-            # contract mode only: allow deterministic peer simulation
-            peer = headers.get("x-override-source-ip") or peer
-        ctx.peer_ip = peer
+        ctx.peer_ip = effective_peer(self.server, headers, self.client_address[0])
         ctx.bearer = _parse_bearer(headers.get("authorization"))
         body = None
         try:
@@ -350,9 +193,18 @@ class _Server(ThreadingHTTPServer):
 
 
 class Daemon:
-    def __init__(self, cfg):
+    """The daemon. Every keyword argument is a TEST SEAM and defaults to real
+    production behaviour (real docker CLI, real JobSupervisor, listeners on the
+    resolved gateway IPs, socket peer IPs, async /v1/run epilogues)."""
+
+    def __init__(self, cfg, *, runner=None, supervisor_factory=None,
+                 listen_hosts=None, peer_override_header=None,
+                 sync_run_epilogue=False):
         self._cfg = cfg
-        self._contract = os.environ.get(_CONTRACT_ENV) == "1"
+        self._test_seams = bool(runner is not None or supervisor_factory is not None
+                                or listen_hosts or peer_override_header
+                                or sync_run_epilogue)
+        self._peer_override_header = peer_override_header
         self._stop_event = threading.Event()
         self._servers = []
         self._audit = AuditWriter(
@@ -361,12 +213,8 @@ class Daemon:
         root_logger = logging.getLogger("dockerctl")
         root_logger.addHandler(_AuditLogHandler(self._audit))
         root_logger.setLevel(logging.DEBUG)
-        if self._contract:
-            self._audit.log(
-                "info",
-                "contract_mode",
-                fake_net_state=os.environ.get(_CONTRACT_STATE_ENV),
-            )
+        if self._test_seams:
+            self._audit.log("info", "test_seams_injected")
         try:
             self._store = CredentialStore(
                 cfg.auth.keys,
@@ -378,7 +226,6 @@ class Daemon:
             self._audit.log("error", "boot_fail_closed_zero_credentials")
             raise
         self._audit.log("info", "credentials_loaded", count=self._store.count())
-        runner = FakeNetRunner(os.environ.get(_CONTRACT_STATE_ENV)) if self._contract else None
         self._scope = NetworkScope(cfg.networks, runner=runner)
 
         # item 6 binding wiring: the TOCTOU membership re-check lives inside
@@ -391,8 +238,8 @@ class Daemon:
                 raise ScopeDenied(
                     "container %r left the operable networks" % cname
                 )
-        if self._contract:
-            self._listeners = ["127.0.0.1"]
+        if listen_hosts:
+            self._listeners = [str(h) for h in listen_hosts]
         else:
             try:
                 self._scope.refresh_accept()
@@ -416,39 +263,24 @@ class Daemon:
         if argv_rules is None:
             argv_rules = ArgvRules()
         image_allow = list(getattr(getattr(cfg, "images", None), "allow", []) or [])
-        if self._contract:
-            # contract fixtures ship no [argv_rules]/[images] sections but the
-            # pinned contract daemon behavior requires a minimal local allow
-            # set (exec: true/echo/sleep; run: the bob-the-agent image repo)
-            contract_rules = build_argv_rules(
-                {"exact": "true", "prefix": "echo\nsleep"}
-            )
-            argv_rules = ArgvRules(
-                list(argv_rules.exact) + list(contract_rules.exact),
-                list(argv_rules.prefix) + list(contract_rules.prefix),
-            )
-            image_allow = sorted(set(image_allow) | {"bob-the-agent"})
         self._executor = DockerExecutor(
             runner=runner,
             argv_allowlist=image_allow,
-            contract=self._contract,
             ttl_cap_s=int(getattr(cfg.limits, "run_ttl_cap_s", 3600)),
             membership_recheck=_recheck,
             # P2R2 FIX 3: per-iteration bounded-poll slice for finish_ephemeral
-            # (getattr-only: NOT a strict-loader ini key)
+            # ([limits] docker_runner_slice_s, declared since task 08)
             runner_max_slice_s=float(
                 getattr(cfg.limits, "docker_runner_slice_s", 5.0) or 5.0
             ),
         )
         self._adoption_slots = AdoptionSlots()
         self._reconciler = Reconciler(
-            runner if self._contract else real_docker_runner,
+            runner if runner is not None else real_docker_runner,
             self._registry,
             adoption_slots=self._adoption_slots,
         )
-        sup_factory = JobSupervisor
-        if self._contract and os.environ.get(_SUP_PROBE_ENV) == "1":
-            sup_factory = _make_sup_probe_factory(cfg.server.state_dir)
+        sup_factory = supervisor_factory if supervisor_factory is not None else JobSupervisor
         self._api = Api(
             cfg,
             self._scope,
@@ -458,7 +290,7 @@ class Daemon:
             limiter=self._limiter,
             executor=self._executor,
             reconciler=self._reconciler,
-            contract=self._contract,
+            contract=bool(sync_run_epilogue),
             argv_rules=argv_rules,
             adoption_slots=self._adoption_slots,
         )
@@ -486,8 +318,8 @@ class Daemon:
         # releases adoption slots and flips registry rows when boot-adopted
         # RUNNING containers go terminal (before this, release() had no
         # production call site and N live adoptees permanently shrank the
-        # effective concurrency cap). Interval from config with a default
-        # (getattr-only: NOT a strict-loader ini key); the watcher shares
+        # effective concurrency cap). Interval from [limits] watch_interval_s
+        # (declared since task 08); the watcher shares
         # the daemon stop event so shutdown ends its loop.
         try:
             self._reconciler.start_watcher(
@@ -503,7 +335,9 @@ class Daemon:
     def _auth_reload_loop(self):
         """Re-read credentials periodically so rotation/revocation is honored
         without a restart (review row: reload() only ever ran at boot)."""
-        interval = max(int(getattr(self._cfg.networks, "cache_refresh_s", 15) or 5), 5)
+        # task 08 (RV-25): its own knob, [auth] reload_s (no longer reusing
+        # networks.cache_refresh_s)
+        interval = max(int(getattr(self._cfg.auth, "reload_s", 15) or 15), 5)
         while not self._stop_event.wait(interval):
             try:
                 self._store.reload()
@@ -520,7 +354,7 @@ class Daemon:
             httpd.daemon_threads = True
             httpd.middleware = self._middleware
             httpd.audit = self._audit
-            httpd.contract_mode = self._contract
+            httpd.peer_override_header = self._peer_override_header
             httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
             self._servers.append(httpd)
             thread = threading.Thread(
@@ -536,7 +370,7 @@ class Daemon:
             "daemon_started",
             listeners=self._listeners,
             port=port,
-            contract_mode=self._contract,
+            test_seams=self._test_seams,
             version=__version__,
         )
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -580,6 +414,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="dockerctl")
     parser.add_argument("--config", required=True, help="path to dockerctl INI")
     args = parser.parse_args(argv)
+    refused = refused_test_env()
+    if refused:
+        _stderr_event(
+            "boot_refused_test_env",
+            error="test-only environment variables are set: %s; unset them "
+                  "(contract mode exists only in tests/contract/contract_daemon.py)"
+                  % ", ".join(refused),
+        )
+        return 2
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

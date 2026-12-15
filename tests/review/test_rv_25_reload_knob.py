@@ -102,7 +102,10 @@ def test_compose_argv_recorded_through_executor_seam(tmp_path):
     assert api._rv_sup.calls[0]["argv"] == ["docker"] + compose[0]
 
 
-_CODE_RE = re.compile(r'ApiError\(\s*\d+\s*,\s*"([a-z_]+)"')
+_CODE_RES = (
+    re.compile(r'(?:ApiError|_error)\(\s*\d+\s*,\s*"([a-z_]+)"'),   # API + middleware
+    re.compile(r'ComposeScopeError\(\s*"([a-z_]+)"'),                 # mapped 1:1 to API codes
+)
 
 
 def test_error_code_vocabulary_is_single_sourced():
@@ -110,7 +113,9 @@ def test_error_code_vocabulary_is_single_sourced():
 
     used = set()
     for path in (REPO_ROOT / "dockerctl").glob("*.py"):
-        used |= set(_CODE_RE.findall(path.read_text()))
+        text = path.read_text()
+        for rx in _CODE_RES:
+            used |= set(rx.findall(text))
     assert used, "no ApiError codes found"
     assert used <= set(ERROR_CODES), sorted(used - set(ERROR_CODES))
     runbook = (REPO_ROOT / "docs" / "RUNBOOK.md").read_text()

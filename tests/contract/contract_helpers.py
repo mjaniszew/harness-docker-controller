@@ -23,10 +23,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-COMPOSE_ENV = "DOCKERCTL_COMPOSE_STATE"      # daemon-side pinned project dir
-CALLS_ENV = "DOCKERCTL_COMPOSE_CALLS"        # executor-call probe file
-FAKE_NET = "DOCKERCTL_FAKE_NET"
-FAKE_NET_STATE = "DOCKERCTL_FAKE_NET_STATE"
+CALLS_ENV = "DOCKERCTL_COMPOSE_CALLS"        # compose-call probe file (test launcher)
+FAKE_NET_STATE = "DOCKERCTL_FAKE_NET_STATE"  # fake engine state (test launcher)
 
 _BASE_URL = "https://127.0.0.1:8445"  # second daemon: distinct port
 
@@ -163,10 +161,8 @@ def compose_daemon():
     }))
 
     env = dict(os.environ)
-    env[FAKE_NET] = "1"
     env[FAKE_NET_STATE] = str(net_state)
-    env[COMPOSE_ENV] = str(pinned)
-    env[CALLS_ENV] = str(probe)
+    env[CALLS_ENV] = str(probe)  # pinned dir comes from the ini [compose] section
 
     from tests.contract.fake_daemon import spawn_daemon, wait_ready, terminate
     log = state_dir / "compose-daemon.out"

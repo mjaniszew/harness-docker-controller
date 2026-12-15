@@ -27,6 +27,7 @@ SECTIONS = {
         "keys",
         "keys_file",
         "boot_fail_closed",
+        "reload_s",
     },
     "limits": {
         "exec_start_per_min",
@@ -40,6 +41,8 @@ SECTIONS = {
         "follow_timeout_s",
         "run_default_ttl_s",
         "run_ttl_cap_s",
+        "docker_runner_slice_s",
+        "watch_interval_s",
     },
     "containers": None,  # free-form: name -> anchored regex
     "compose": {"pinned_project_dir", "compose_files"},
@@ -66,7 +69,11 @@ _LIMIT_DEFAULTS = {
     "follow_timeout_s": 60,
     "run_default_ttl_s": 600,
     "run_ttl_cap_s": 3600,
+    "watch_interval_s": 5,
 }
+_SLICE_DEFAULT_S = 5.0
+_RELOAD_DEFAULT_S = 15
+_RELOAD_MIN_S = 5
 
 
 class ConfigError(Exception):
@@ -248,9 +255,11 @@ def _build_networks(parser):
     operable = _split_multi(_required("networks", "operable", raw.get("operable")))
     _require_nonempty("networks", "operable", operable)
     if not set(operable) <= set(accept_from):
-        log.warning(
-            "[networks] operable networks outside accept_from: %s",
-            sorted(set(operable) - set(accept_from)),
+        # task 08 (RV-25): a boot error, no longer a warning - an operable
+        # network whose members could never call the daemon is a misconfig
+        raise ConfigError(
+            "[networks] operable networks outside accept_from: %s"
+            % sorted(set(operable) - set(accept_from))
         )
     cache_refresh_s = 15
     if "cache_refresh_s" in raw:
@@ -280,11 +289,17 @@ def _build_auth(parser, state_dir):
         boot_fail_closed = _as_bool(
             "auth", "boot_fail_closed", _required("auth", "boot_fail_closed", raw["boot_fail_closed"])
         )
+    reload_s = _RELOAD_DEFAULT_S
+    if "reload_s" in raw:
+        reload_s = _as_int("auth", "reload_s", _required("auth", "reload_s", raw["reload_s"]))
+        if reload_s < _RELOAD_MIN_S:
+            raise ConfigError("[auth] reload_s must be >= %d" % _RELOAD_MIN_S)
     return SimpleNamespace(
         keys=keys,
         keys_file=keys_file,
         boot_fail_closed=boot_fail_closed,
         token_dir=state_dir.rstrip("/") + "/tokens",
+        reload_s=reload_s,
     )
 
 
@@ -297,6 +312,15 @@ def _build_limits(parser):
             values[key] = _as_int("limits", key, _required("limits", key, raw[key]))
         else:
             values[key] = default
+    values["docker_runner_slice_s"] = _SLICE_DEFAULT_S
+    if "docker_runner_slice_s" in raw:
+        try:
+            value = float(str(raw["docker_runner_slice_s"]).strip())
+        except ValueError:
+            value = -1.0
+        if value <= 0:
+            raise ConfigError("[limits] docker_runner_slice_s must be a positive number")
+        values["docker_runner_slice_s"] = value
     return SimpleNamespace(**values)
 
 

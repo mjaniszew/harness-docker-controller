@@ -3,11 +3,11 @@
 Routes: POST /v1/compose (pinned compose surface + dangerous gate) and
 POST /v1/confirm (intent -> approval -> one-time token). The mixin is
 composed into the Api class; all errors pass through the pinned ApiError
-shape. The compose EXECUTION funnels through the single Executor seam
-(argv lists; zero agent-supplied paths).
+shape. The compose job argv is recorded through the single Executor seam
+(DockerExecutor.record_job, task 08) and spawned by the supervisor factory
+(argv lists; zero agent-supplied paths; no env-var overrides).
 """
 
-import json
 import math
 import os
 import uuid
@@ -31,8 +31,6 @@ from .gate import TOKEN_TTL_S, IntentStore
 from .middleware import RateLimited, Response
 from .api import ApiError
 
-_COMPOSE_ENV = "DOCKERCTL_COMPOSE_STATE"
-_CALLS_ENV = "DOCKERCTL_COMPOSE_CALLS"
 
 
 def _compose_scope_cfg(cfg):
@@ -125,11 +123,6 @@ class ApiComposeConfirm:
 
             # 3. compose-file allowlist (row 11) + dangerous classifier below
             pinned_dir, allowlist = _compose_scope_cfg(self._cfg)
-            if os.environ.get(_COMPOSE_ENV):
-                pinned_dir = os.environ[_COMPOSE_ENV]
-                cfg_files = list(getattr(self._cfg.compose, "compose_files", []) or [])
-                if cfg_files:
-                    allowlist = cfg_files
             compose_file = body.get("compose_file") or (
                 allowlist[0] if allowlist else "compose.yaml"
             )
@@ -187,7 +180,6 @@ class ApiComposeConfirm:
                 str(r) for r in
                 list(getattr(getattr(self._cfg, "images", None), "allow", []) or [])
             )
-            allowed_repos.add("bob-the-agent")
             try:
                 validate_image_ref(image, allowed_repos)
             except ComposeScopeError as exc:
@@ -339,36 +331,18 @@ class ApiComposeConfirm:
             extra_files=([override] if override else ()),
             pull=pull,
         )
-        base_job_argv = ["docker"] + argv
-        self._record_executor_call(base_job_argv)
+        # task 08 (RV-25): compose jobs go through the single Executor seam
+        # (recorded in executor.calls) and the same memory admission as exec
+        if self._executor is not None:
+            base_job_argv = self._executor.record_job(argv)
+        else:
+            base_job_argv = ["docker"] + [str(t) for t in argv]
 
+        estimate = 2 * self._ring_bytes
+        if not self._memory_admission(estimate):
+            raise ApiError(503, "daemon_busy", "memory bound exceeded")
         job_id = uuid.uuid4().hex
         self._register_job(job_id, "compose", "running", "compose:%s" % PROJECT_PIN, identity)
-        if self._contract:
-            # contract mode: the shim echoes a deterministic line and exits 0
-            import sys as _sys
-            from .api import _CONTRACT_SHIM
-            run_argv = [_sys.executable, "-c", _CONTRACT_SHIM]
-            del _CONTRACT_SHIM
-            stdin_payload = json.dumps({
-                "argv": ["echo", "compose-%s-ok" % action],
-            }).encode("utf-8")
-            ring_out = self._ring_cls(self._ring_bytes)
-            ring_err = self._ring_cls(self._ring_bytes)
-            try:
-                sup = self._supervisor_factory(
-                    run_argv, timeout_s, ring_out, ring_err,
-                    on_exit=self._on_job_exit, job_id=job_id,
-                    stdin_payload=stdin_payload,
-                )
-                handle = sup.start()
-            except (OSError, ValueError) as exc:
-                self._registry.update(job_id, state="lost", error="spawn_failed: %r" % (exc,))
-                raise ApiError(500, "internal_error", "job spawn failed")
-            self._handles[job_id] = handle
-            self._sups[job_id] = sup
-            return Response(202, {"job_id": job_id})
-        # real mode: docker compose via the JobSupervisor like exec
         ring_out = self._ring_cls(self._ring_bytes)
         ring_err = self._ring_cls(self._ring_bytes)
         try:
@@ -383,17 +357,5 @@ class ApiComposeConfirm:
             raise ApiError(500, "internal_error", "job spawn failed")
         self._handles[job_id] = handle
         self._sups[job_id] = sup
+        self._hold_bytes(job_id, estimate)
         return Response(202, {"job_id": job_id})
-
-    def _record_executor_call(self, argv):
-        """Contract-mode probe: the compose argv shape is recorded to the
-        calls file so tests assert zero-spawn-on-deny + the pinned dir."""
-        path = os.environ.get(_CALLS_ENV)
-        self._last_compose_argv = list(argv)
-        if not path:
-            return
-        try:
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps([str(t) for t in argv]) + "\n")
-        except OSError:
-            pass

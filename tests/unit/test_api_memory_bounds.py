@@ -95,15 +95,19 @@ def _ctx(path, method="POST", body=None):
 
 def _recording_sup_factory(recorded):
     # Binding decision A: record inputs, return a REAL JobSupervisor.
-    from dockerctl.jobs import JobSupervisor
+    # Task 08 (intentional): the Api always hands over the real
+    # `docker exec ...` argv now; the contract shim substitution moved into
+    # tests.fakes.ShimSupervisorFactory (a real JobSupervisor running the
+    # stdin-fed Python shim), so no docker is ever spawned here.
+    from tests.fakes import ShimSupervisorFactory
+
+    shim = ShimSupervisorFactory()
 
     def factory(argv, timeout_s, ring_out, ring_err, on_exit=None, job_id=None,
                 stdin_payload=None):
         recorded.append({"argv": list(argv), "job_id": job_id})
-        return JobSupervisor(
-            argv, timeout_s, ring_out, ring_err, on_exit=on_exit,
-            job_id=job_id, stdin_payload=stdin_payload,
-        )
+        return shim(argv, timeout_s, ring_out, ring_err, on_exit=on_exit,
+                    job_id=job_id, stdin_payload=stdin_payload)
 
     return factory
 
@@ -201,7 +205,7 @@ def test_run_cancel_removes_container():
     def runner(argv):  # 3-tuple stub (binding for NEW tests)
         return (0, "", "")
 
-    executor = DockerExecutor(runner=runner, argv_allowlist=["img"], contract=False)
+    executor = DockerExecutor(runner=runner, argv_allowlist=["img"])
     api = Api(
         _cfg(_limits()),
         _ScopeStub(),
@@ -251,7 +255,7 @@ def test_run_slot_counts_against_cap():
             return (0, "cid-m6\n", "")
         return (0, "", "")
 
-    executor = DockerExecutor(runner=runner, argv_allowlist=["bob-the-agent"], contract=False)
+    executor = DockerExecutor(runner=runner, argv_allowlist=["bob-the-agent"])
     limiter = RateLimiter(
         exec_start_per_min=30, concurrent_execs=4, control_ops_per_min=60
     )

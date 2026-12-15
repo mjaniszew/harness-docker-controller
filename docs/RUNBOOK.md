@@ -302,3 +302,58 @@ Job-level `error_code` values: `run_ttl_expired` (state `lost`) and
 `run_failed` (`docker wait` failed or the container never started; state
 `lost`).
 
+### O. Error-code vocabulary and boot guards (task 08)
+
+Every error body is `{"error": {"code", "message", "fields"}}`. The
+vocabulary is single-sourced in `dockerctl/errors.py` (`ERROR_CODES`).
+A test fails if the code raises anything not listed there, or if this table
+misses a code.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `argv_not_allowed` | 400 | argv rejected by [argv_rules] / shell + metacharacter bans |
+| `compose_file_unreadable` | 400 | pinned compose file present but unparseable (fail-closed) |
+| `image_not_allowed` | 400 | image repo not in [images] allow, or no explicit tag |
+| `invalid_argument` | 400 | malformed body/query field (type, range, shape) |
+| `invalid_container` | 400 | container name has an illegal shape |
+| `unauthorized` | 401 | missing, malformed or unknown bearer token |
+| `approval_not_allowed` | 403 | approval attempted over the API; use dockerctl-confirm on the host |
+| `confirm_expired` | 403 | intent/token unknown, unapproved, used, expired or another identity's |
+| `confirm_required` | 403 | dangerous op needs host approval; fields.intent_id names the intent |
+| `scope_denied` | 403 | target/network/compose file outside the configured scope |
+| `source_network_denied` | 403 | peer is not a member of an accept_from network (pre-auth) |
+| `container_not_found` | 404 | target container absent from the engine |
+| `not_found` | 404 | unknown route or job (or another identity's job) |
+| `buffer_lost` | 410 | requested stream offset already evicted; fields.frontier |
+| `rate_limited` | 429 | rate limit exceeded; fields.retry_after_s |
+| `internal_error` | 500 | unexpected daemon failure (also job spawn failure) |
+| `daemon_busy` | 503 | job buffer memory bound exhausted |
+| `executor_unavailable` | 503 | daemon has no docker executor for this operation |
+| `network_inspect_failed` | 503 | network membership could not be verified (fail-closed) |
+| `run_create_failed` | 503 | /v1/run: docker create failed |
+| `run_start_failed` | 503 | /v1/run: docker start failed (container removed, job failed) |
+| `run_ttl_expired` | 503 | /v1/run: TTL expired (synchronous epilogue only) |
+| `run_unavailable` | 503 | /v1/run: daemon has no executor |
+
+Job-level `error_code` values (in `GET /v1/exec/{id}`, not HTTP errors):
+`run_ttl_expired`, `run_failed`, `run_start_failed`, `run_create_failed`.
+
+Configuration keys added in task 08:
+- `[auth] reload_s` (default 15, minimum 5): how often credentials are
+  re-read for rotation/revocation. Previously this reused
+  `[networks] cache_refresh_s`.
+- `[limits] docker_runner_slice_s` (default 5.0): per-iteration `docker wait`
+  slice for run containers.
+- `[limits] watch_interval_s` (default 5): cadence of the adoption-slot
+  watcher.
+- `[networks] operable` must be a subset of `accept_from`. Anything else is
+  now a boot error (exit 2), not a warning.
+
+Boot guard against test hooks: `python -m dockerctl.dockerctl` refuses to start
+(exit 2, `boot_refused_test_env` on stderr) when any environment variable
+starting with `DOCKERCTL_FAKE_`, `DOCKERCTL_COMPOSE_` or `DOCKERCTL_CONTRACT_`
+is set. The production daemon has no contract or test mode. Contract tests run
+the same `Daemon` through `tests/contract/contract_daemon.py`, which injects
+the fakes from `tests/fakes.py` explicitly. There is no peer-override header,
+no compose-directory override, and no hardcoded image allow in production.
+

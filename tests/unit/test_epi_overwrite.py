@@ -135,7 +135,7 @@ def test_cancelled_row_survives_epilogue_executor_error():
     # current-state check lands in _epilogue.
     from dockerctl.executor import DockerExecutor
 
-    executor = DockerExecutor(runner=_epi_runner(), argv_allowlist=["img"], contract=False)
+    executor = DockerExecutor(runner=_epi_runner(), argv_allowlist=["img"])
     api = _make_api(executor)
     job_id = _start_run(api)
 
@@ -165,7 +165,7 @@ def test_cancelled_row_survives_epilogue_ttl_expiry():
         return time.monotonic() + (1000000.0 if jumped.is_set() else 0.0)
 
     executor = DockerExecutor(
-        runner=_epi_runner(), argv_allowlist=["img"], contract=False, clock=fake_clock
+        runner=_epi_runner(), argv_allowlist=["img"], clock=fake_clock
     )
     api = _make_api(executor)
     job_id = _start_run(api)
@@ -192,7 +192,7 @@ def test_non_terminal_state_allows_epilogue_update():
     # normal failure path.
     from dockerctl.executor import DockerExecutor
 
-    executor = DockerExecutor(runner=_epi_runner(), argv_allowlist=["img"], contract=False)
+    executor = DockerExecutor(runner=_epi_runner(), argv_allowlist=["img"])
     api = _make_api(executor)
     job_id = _start_run(api)
 

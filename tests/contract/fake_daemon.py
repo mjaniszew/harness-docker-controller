@@ -51,7 +51,9 @@ class DaemonClient:
 def spawn_daemon(repo_root, config_path, env, log_path):
     outf = open(log_path, "wb")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "dockerctl.dockerctl", "--config", str(config_path)],
+        # task 08: the test-only launcher injects the fakes (production
+        # `python -m dockerctl.dockerctl` has no contract mode)
+        [sys.executable, "-m", "tests.contract.contract_daemon", "--config", str(config_path)],
         cwd=str(repo_root),
         stdout=outf,
         stderr=subprocess.STDOUT,
@@ -112,13 +114,12 @@ class DaemonRunner:
         if self.proc is not None:
             return self.client
         env = dict(os.environ)
-        env["DOCKERCTL_FAKE_NET"] = "1"
         env["DOCKERCTL_FAKE_NET_STATE"] = self.spec.net_state
-        # WP2 row-41 seam: mirror the child's fake-net-state path into the
-        # PARENT process env so dockerctl.dockerctl._fake_net_create_records()
-        # can read the daemon-side recorded create argvs (persisted in the
-        # state file by the daemon subprocess).
-        os.environ["DOCKERCTL_FAKE_NET_STATE"] = self.spec.net_state
+        # row-41 seam: let tests.fakes._fake_net_create_records() in the
+        # PARENT process read the create argvs the daemon persists (task 08:
+        # an explicit setter, not os.environ)
+        from tests.fakes import set_fake_net_state_path
+        set_fake_net_state_path(self.spec.net_state)
         # Item 3 (contract-mode seam): the daemon wraps its supervisor
         # factory so every invocation appends one probe row to
         # <state_dir>/sup_probe.jsonl; the zero-spawn-on-deny test counts

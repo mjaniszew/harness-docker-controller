@@ -4,7 +4,6 @@ import datetime
 import json
 import math
 import re
-import sys
 import threading
 import time
 import uuid
@@ -36,26 +35,6 @@ _TERMINAL_RETENTION_S = 300.0
 _STREAM_TIMEOUT_MARKER = json.dumps(
     {"event": "end", "reason": "timeout"}, separators=(",", ":")
 )
-
-# Contract-mode exec shim: the requested argv is delivered via stdin (a
-# 6 MiB 'echo' payload would exceed the kernel E2BIG argv limit), and the
-# shim reproduces the pinned semantics:
-#   ["true"]       -> exit 0, no output
-#   ["echo", X...] -> writes the spaced args + newline on stdout, exit 0
-#   ["sleep", N]   -> stays running N seconds (cancellable)
-_CONTRACT_SHIM = (
-    "import json, sys, time\n"
-    "spec = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
-    "argv = spec.get('argv') or []\n"
-    "if argv and argv[0] == 'echo':\n"
-    "    sys.stdout.write(' '.join(argv[1:]) + '\\n')\n"
-    "    sys.stdout.flush()\n"
-    "    sys.exit(0)\n"
-    "if argv and argv[0] == 'sleep':\n"
-    "    time.sleep(float(argv[1]))\n"
-    "sys.exit(0)\n"
-)
-
 
 class ApiError(Exception):
     """Structured API failure -> Response with the pinned error body shape."""
@@ -180,6 +159,9 @@ class Api(ApiComposeConfirm):
         self._limiter = limiter
         self._executor = executor
         self._reconciler = reconciler
+        # `contract` (historical name) now ONLY means: run /v1/run epilogues
+        # synchronously, for deterministic tests. It changes no argv and
+        # enables no fake (task 08, RV-20).
         self._contract = bool(contract)
         self._adoption_slots = adoption_slots
         self._argv_rules = argv_rules if argv_rules is not None else getattr(
@@ -579,8 +561,7 @@ class Api(ApiComposeConfirm):
         argv = body.get("argv")
         timeout_raw = body.get("timeout_s")
 
-        self._validate_container(record, container)
-        networks = self._gate_target(record, container)
+        networks = self._gate_target(record, container)  # validates once (RV-25)
 
         if not isinstance(argv, list) or not argv:
             raise ApiError(400, "invalid_argument", "argv must be a non-empty JSON array")
@@ -653,14 +634,10 @@ class Api(ApiComposeConfirm):
         ring_err = RingBuffer(self._ring_bytes)
         self._register_job(job_id, "exec", RUNNING, container, identity)
 
-        if self._contract:
-            run_argv = [sys.executable, "-c", _CONTRACT_SHIM]
-            stdin_payload = json.dumps(
-                {"argv": [str(tok) for tok in argv]}
-            ).encode("utf-8")
-        else:
-            run_argv = ["docker", "exec", container, *[str(tok) for tok in argv]]
-            stdin_payload = None
+        # always the real argv; tests substitute behaviour through an
+        # injected supervisor_factory (task 08: no contract branch here)
+        run_argv = ["docker", "exec", container, *[str(tok) for tok in argv]]
+        stdin_payload = None
 
         try:
             sup = self._supervisor_factory(
@@ -1042,8 +1019,7 @@ class Api(ApiComposeConfirm):
     def _logs(self, ctx, record, identity):
         query = dict(getattr(ctx, "query", {}) or {})
         container = query.get("container")
-        self._validate_container(record, container)
-        self._gate_target(record, container)
+        self._gate_target(record, container)  # validates once (RV-25)
 
         tail = self._tail_default
         raw_tail = query.get("tail")
@@ -1058,7 +1034,7 @@ class Api(ApiComposeConfirm):
         tail = min(tail, self._tail_max)
 
         if self._executor is None:
-            raise ApiError(503, "network_inspect_failed", "executor unavailable")
+            raise ApiError(503, "executor_unavailable", "executor unavailable")
         rc, stdout, stderr = self._executor.run(
             self._executor.logs_argv(container, tail)
         )

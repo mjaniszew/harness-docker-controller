@@ -48,8 +48,6 @@ import os
 from .executor import _split_image
 
 LAST_GOOD_TAG = "bob-the-agent:last-good"
-START_PERIOD_S = 120.0        # compose start_period guard (SS8.7)
-FAIL_THRESHOLD = 4            # ~2 min sustained at a 30 s watchdog cadence
 
 
 class SelfUpdateError(Exception):
@@ -281,47 +279,6 @@ class SelfUpdateDriver:
         }
 
 
-# ---- watchdog decision logic (SS8.7; matrix rows 22-24) ----
-
-WATCHDOG_FAILED = "recreate-last-good"
-
-
-class _WatchdogLogic:
-    """decide() mirrors dockerctl-watchdog.sh; None = take NO action."""
-
-    def decide(self, health_status, uptime_s, consecutive_failures,
-               inflight=False, last_good_present=True):
-        # row 24: in-flight/cool-down skip wins over everything
-        if inflight:
-            return None
-        # row 22: a healthy container is never touched
-        if str(health_status).lower() == "healthy":
-            return None
-        # unknown/absent health state: no action (fail-closed missing signal)
-        if str(health_status).lower() not in ("unhealthy", "failing"):
-            return None
-        # start_period guard: a fresh container is never acted on
-        if float(uptime_s) <= START_PERIOD_S:
-            return None
-        # threshold: only sustained failure (~2 min at a 30 s cadence)
-        if int(consecutive_failures) < FAIL_THRESHOLD:
-            return None
-        if not last_good_present:
-            return "re-pin-latest"
-        return WATCHDOG_FAILED
-
-
-WATCHDOG = _WatchdogLogic()
-
-
-def watchdog_recreate_argv(project_dir, override, compose_files=("compose.yaml",)):
-    """The pinned recreate argv: compose project + host-owned override file
-    pinning last-good; --no-deps; NEVER a daemon-touching command."""
-    return [
-        "docker", "compose",
-        "-p", "bob-the-agent",
-        "--project-directory", str(project_dir),
-        "-f", os.path.join(str(project_dir), str(compose_files[0])),
-        "-f", str(override),
-        "up", "-d", "--no-deps", "agent",
-    ]
+# Task 08 (RV-26): the Python watchdog decision model (WATCHDOG,
+# watchdog_recreate_argv) was removed: nothing used it. The watchdog is
+# packaging/dockerctl-watchdog.sh (task 05 fixes it; tests/review/test_rv_11_*).

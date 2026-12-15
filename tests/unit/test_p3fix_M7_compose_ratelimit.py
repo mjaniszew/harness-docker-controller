@@ -91,6 +91,9 @@ def _make_api(tmp, limiter):
         compose=SimpleNamespace(
             pinned_project_dir=str(tmp), compose_files=["compose.yaml"],
         ),
+        # task 08 (RV-20): the compose layer no longer hardcodes the
+        # bob-the-agent repo; the allowlist must come from config
+        images=SimpleNamespace(allow=["bob-the-agent"]),
     )
     return Api(
         cfg,

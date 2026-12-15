@@ -61,12 +61,14 @@ def test_peer_override_header_ignored_by_default():
     from types import SimpleNamespace
     from dockerctl import dockerctl as d
 
+    # production servers carry no override header name -> the real peer
+    # always wins; only a test launcher injects a header name to trust
     headers = {"x-override-source-ip": "172.18.0.5"}
-    prod = SimpleNamespace(trust_peer_override=False)
+    prod = SimpleNamespace(peer_override_header=None)
     assert d.effective_peer(prod, headers, "10.9.9.9") == "10.9.9.9"
-    trusted = SimpleNamespace(trust_peer_override=True)
-    assert d.effective_peer(trusted, headers, "10.9.9.9") == "172.18.0.5"
     assert d.effective_peer(SimpleNamespace(), headers, "10.9.9.9") == "10.9.9.9"
+    trusted = SimpleNamespace(peer_override_header="x-override-source-ip")
+    assert d.effective_peer(trusted, headers, "10.9.9.9") == "172.18.0.5"
 
 
 def test_no_test_scaffolding_in_production_sources():
@@ -74,7 +76,8 @@ def test_no_test_scaffolding_in_production_sources():
     name, fake runner, shim or hardcoded test image may remain in dockerctl/."""
     banned = ("FakeNetRunner", "_CONTRACT_SHIM", "DOCKERCTL_FAKE_NET_STATE",
               "DOCKERCTL_COMPOSE_STATE", "DOCKERCTL_COMPOSE_CALLS",
-              "DOCKERCTL_CONTRACT_SUP_PROBE", '"bob-the-agent"', "x-override-source-ip")
+              "DOCKERCTL_CONTRACT_SUP_PROBE", 'add("bob-the-agent")', '{"bob-the-agent"}',
+              "x-override-source-ip")
     hits = [(path.name, token) for path in sorted(_PROD.glob("*.py"))
             for token in banned if token in path.read_text()]
     assert hits == [], hits

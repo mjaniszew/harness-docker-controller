@@ -261,7 +261,7 @@ def test_row41_run_network_outside_operable_rejected(fake_daemon, contract_env):
     # smuggled host/bridge/default is REJECTED (403 scope_denied, no create)
     # instead of silently ignored; an explicit operable network is used.
     fake_daemon.ensure_started()
-    from dockerctl import dockerctl as dctl_mod
+    from tests import fakes as dctl_mod  # task 08: fakes live in tests/
 
     audit_path = pathlib.Path(contract_env.state_dir) / "audit" / "audit.jsonl"
     prev_records = list(dctl_mod._fake_net_create_records())

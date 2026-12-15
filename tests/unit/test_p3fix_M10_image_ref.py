@@ -47,6 +47,9 @@ def _make_api(tmp, executor=None, contract=False, image_allow=("bob-the-agent",)
         compose=SimpleNamespace(
             pinned_project_dir=str(tmp), compose_files=["compose.yaml"],
         ),
+        # task 08 (RV-20): the compose layer no longer hardcodes the
+        # bob-the-agent repo; the allowlist must come from config
+        images=SimpleNamespace(allow=["bob-the-agent"]),
     )
     # MAJOR 10 is the executor-None mode: NO executor is wired (the
     # review's api_compose_confirm.py:165 branch) - the compose layer must
