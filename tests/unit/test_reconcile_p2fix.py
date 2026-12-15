@@ -27,6 +27,14 @@
 import json
 
 
+
+def _ndjson(rows):
+    """Task 06 (RV-13): real `docker ps --format {{json .}}` is NDJSON (one
+    object per line), never one JSON list - the old fixture masked the bug."""
+    if isinstance(rows, list):
+        return "".join(json.dumps(r) + "\n" for r in rows)
+    return json.dumps(rows)
+
 def _ps_entry(cid, name, job_label=None, state="running"):
     labels = ["dockerctl.owner=dockerctl"]
     if job_label is not None:
@@ -40,7 +48,7 @@ def _make_runner(recorded, ps_rows, inspects):
     def runner(argv):
         recorded.append(list(argv))
         if argv[:1] == ["ps"]:
-            return (0, json.dumps(ps_rows), "")
+            return (0, _ndjson(ps_rows), "")
         if argv[:1] == ["inspect"]:
             target = argv[-1].lstrip("/")
             data = inspects.get(argv[-1]) or inspects.get(target)

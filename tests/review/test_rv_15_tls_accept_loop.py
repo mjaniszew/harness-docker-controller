@@ -18,10 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-15: TLS handshake in accept loop stalls listener -> docs/tasks/06-runtime-robustness.md",
-)
 
 
 @pytest.fixture
@@ -67,7 +63,6 @@ def daemon(cert):
     d.stop()
 
 
-@XF
 def test_idle_peer_does_not_block_other_clients(daemon):
     _d, port = daemon
     idle = socket.create_connection(("127.0.0.1", port))

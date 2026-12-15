@@ -28,6 +28,14 @@
 import json
 
 
+
+def _ndjson(rows):
+    """Task 06 (RV-13): real `docker ps --format {{json .}}` is NDJSON (one
+    object per line), never one JSON list - the old fixture masked the bug."""
+    if isinstance(rows, list):
+        return "".join(json.dumps(r) + "\n" for r in rows)
+    return json.dumps(rows)
+
 def _job(job_id, identity, state="running", kind="exec"):
     return {
         "job_id": job_id,
@@ -94,7 +102,7 @@ def _reconcile_runner(recorded):
     def runner(argv):
         recorded.append(list(argv))
         if argv[:1] == ["ps"]:
-            return (0, json.dumps(ps_payload))
+            return (0, _ndjson(ps_payload))
         if argv[:1] == ["inspect"]:
             target = argv[-1].lstrip("/")
             data = inspects.get(argv[-1]) or inspects.get(target)

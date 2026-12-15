@@ -9,10 +9,6 @@ import pytest
 
 from _rv_helpers import call, ctx, make_api
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-14: logs follow stalls at full tail window / no rate limit -> docs/tasks/06-runtime-robustness.md",
-)
 
 NAME = "bob-the-agent"
 
@@ -52,17 +48,21 @@ class CountingLimiter:
         raise AttributeError(name)
 
 
-@XF
 def test_follow_emits_lines_after_window_full(tmp_path):
-    api = make_api(tmp_path, executor=SlidingLogs(), follow_timeout_s=0.4)
+    # task 06: follow polls at most every 0.5 s (bounded spawns), so the
+    # window must fit >= 2 polls (was 0.4 s in the original RED test)
+    ex = SlidingLogs()
+    api = make_api(tmp_path, executor=ex, follow_timeout_s=1.6)
     status, _body, resp = call(api, ctx("/v1/logs", method="GET",
                                         query={"container": NAME, "tail": "3", "follow": "1"}))
     assert status == 200
     raw = resp.raw or ""
     assert "line-3" in raw and "line-4" in raw, raw
+    datas = [l for l in raw.splitlines() if '"chunk"' in l]
+    assert len(datas) == len(set(datas)), "duplicate lines re-emitted: %r" % raw
+    assert len(ex.calls) <= int(1.6 / 0.5) + 2, "logs spawned %d times" % len(ex.calls)
 
 
-@XF
 def test_logs_charges_control_bucket(tmp_path):
     limiter = CountingLimiter()
     api = make_api(tmp_path, executor=SlidingLogs(), limiter=limiter)
@@ -70,3 +70,16 @@ def test_logs_charges_control_bucket(tmp_path):
                                     query={"container": NAME, "tail": "3"}))
     assert status == 200, body
     assert limiter.control >= 1, "GET /v1/logs consumed no rate-limit bucket"
+
+
+def test_since_is_passed_to_docker_logs(tmp_path):
+    ex = SlidingLogs()
+    api = make_api(tmp_path, executor=ex)
+    status, body, _ = call(api, ctx("/v1/logs", method="GET",
+                                    query={"container": NAME, "tail": "3", "since": "120"}))
+    assert status == 200, body
+    argv = ex.calls[-1]
+    assert "--since" in argv and argv[argv.index("--since") + 1] == "120s", argv
+    status, body, _ = call(api, ctx("/v1/logs", method="GET",
+                                    query={"container": NAME, "since": "yesterday; rm"}))
+    assert status == 400, body

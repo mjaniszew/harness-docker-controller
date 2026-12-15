@@ -24,6 +24,14 @@ _FAKE_NET_CREATE_LOCK = threading.Lock()
 _STATE_PATH = [None]
 
 
+
+def _ndjson(rows):
+    """Task 06 (RV-13): real `docker ps --format {{json .}}` is NDJSON (one
+    object per line), never one JSON list - the old fixture masked the bug."""
+    if isinstance(rows, list):
+        return "".join(json.dumps(r) + "\n" for r in rows)
+    return json.dumps(rows)
+
 def set_fake_net_state_path(path):
     """Parent test process: point _fake_net_create_records() at the state
     file a launched contract daemon persists into (never via os.environ, so
@@ -197,7 +205,7 @@ class FakeNetRunner:
             return (0, "\n".join(str(ln) for ln in lines), "")
         if argv[:1] == ["ps"]:
             # docker ps --format {{json .}} rows come from the 'ps' state key
-            return (0, json.dumps(state.get("ps", [])), "")
+            return (0, _ndjson(state.get("ps", [])), "")
         return (1, "fake: unsupported argv: %r" % (argv,), "")
 
 
