@@ -113,6 +113,21 @@ if docker image inspect "${RUN_TAG}" >/dev/null 2>&1; then
 fi
 docker tag "${ALPINE_IMG}" "${RUN_TAG}"
 TAGGED="${RUN_TAG}"
+# task 02: two entrypoint variants for 06c/06d, made with `docker commit
+# --change` from a never-started alpine container (no build cache left).
+# The /v1/run argv ("echo x") still passes [argv_rules]; the entrypoint
+# ignores it.
+EXIT3_TAG="dctl-e2e-alpine:exit3"
+SLEEPER_TAG="dctl-e2e-alpine:sleeper"
+mk_variant() { # mk_variant <tag> <entrypoint-json>
+  local tmpc
+  tmpc="$(docker create "${ALPINE_IMG}" true)"
+  docker commit --change "ENTRYPOINT $2" "${tmpc}" "$1" >/dev/null
+  docker rm -f "${tmpc}" >/dev/null
+  TAGGED="${TAGGED} $1"
+}
+mk_variant "${EXIT3_TAG}" '["sh","-c","echo err-marker >&2; exit 3"]'
+mk_variant "${SLEEPER_TAG}" '["sh","-c","echo alive; sleep 30"]'
 
 TMP="$(mktemp -d /tmp/dctl-e2e.XXXXXX)"
 TMP="$(cd "${TMP}" && pwd -P)"
@@ -320,6 +335,10 @@ RUN_CID="$(cat "${TMP}/shared/run_container_id" 2>/dev/null || true)"
 } >> "${F06}" 2>&1
 sleep 12
 sc 06-run-ephemeral 06b
+sc 06-run-ephemeral 06c
+sc 06-run-ephemeral 06d
+SLEEPER_NAME="$(cat "${TMP}/shared/sleeper_container" 2>/dev/null || true)"
+sleep 2
 {
   echo
   echo "# HOST EVIDENCE after TTL"
@@ -327,6 +346,13 @@ sc 06-run-ephemeral 06b
   docker ps -a --filter "label=dockerctl.job_id=${RUN_JOB}" --format 'table {{.ID}}\t{{.Names}}\t{{.Status}}'
   echo "\$ docker ps -a --filter name=dockerctl-run-"
   docker ps -a --filter name=dockerctl-run- --format 'table {{.ID}}\t{{.Names}}\t{{.Status}}'
+  if [ -n "${SLEEPER_NAME}" ]; then
+    if docker ps -a --format '{{.Names}}' | grep -qx "${SLEEPER_NAME}"; then
+      echo "HOST RESULT 06d: FAIL -- cancelled run container ${SLEEPER_NAME} still exists"
+    else
+      echo "HOST RESULT 06d: PASS -- cancelled run container ${SLEEPER_NAME} was removed"
+    fi
+  fi
 } >> "${F06}" 2>&1
 kill "${EVENTS_PID}" >/dev/null 2>&1 || true
 wait "${EVENTS_PID}" 2>/dev/null || true

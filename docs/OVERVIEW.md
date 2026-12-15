@@ -19,7 +19,10 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
   gateway IP (never 0.0.0.0); non-member sources get a pre-auth
   `403 source_network_denied`.
 - **Exec/logs/run/jobs surface**: bounded exec + log ring buffers, `/v1/run`
-  ephemeral workloads with TTL caps, in-flight job registry.
+  ephemeral containers (create -> start -> wait -> output captured -> rm;
+  optional operable `network`, `[run]` resource/security limits, owned
+  `dockerctl-run-*` containers reachable by logs/exec while alive; RUNBOOK
+  section N), TTL caps, in-flight job registry.
 - **Confirm gate**: host-side intent store with one-time 10-min tokens
   bound to op+payload+owner (dockerctl/gate.py). Approval is host-only via
   `dockerctl-confirm` (confirm_helper.py), which writes the store directly;
@@ -56,6 +59,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 9. Compose image allowlist rules: RUNBOOK section I.
 10. Secrets hygiene: RUNBOOK section L.
 11. Confirm gate approval (dockerctl-confirm): RUNBOOK section M.
+12. `/v1/run` ephemeral containers (body, limits, errors): RUNBOOK section N.
 
 ## Pointers
 

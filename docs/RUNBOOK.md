@@ -247,3 +247,58 @@ no API route accepts admin actions (approval has no network surface). Per-key
 binding of a token to a source container is also deferred to the
 containerized deployment task (09), since container IPs change on every recreate.
 
+### N. `/v1/run` ephemeral containers (task 02)
+
+`POST /v1/run` starts a throwaway container in an operable network, for
+example to test a program in isolation. It is removed once it exits.
+
+Request body:
+
+| Field | Required | Rules |
+|---|---|---|
+| `image` | yes | `[images] allow` repo with an explicit tag (bare `:latest` rejected) |
+| `argv` | yes | non-empty string array; `[argv_rules]` + shell/metacharacter bans apply |
+| `ttl_s` | no | 1..`[limits] run_ttl_cap_s` (default `run_default_ttl_s`) |
+| `network` | no | must be one of `[networks] operable` (default: the first). Anything else, including `host` or `bridge`, gets `403 scope_denied` |
+| `env` | no | object: at most 32 keys matching `^[A-Za-z_][A-Za-z0-9_]{0,63}$`, string values, at most 8 KiB total |
+| `workdir` | no | absolute path, at most 256 chars |
+
+Response: `202 {job_id, container_id, container, network}`. `container` is
+`dockerctl-run-<first 8 hex of job_id>`, which is also a network alias, so
+siblings on that network can reach it by name.
+
+Lifecycle: `docker create` (hardened) → `docker start` → `docker wait`
+(TTL-bounded) → `State.StartedAt` check → `docker logs` (stdout/stderr kept
+apart, `--tail [limits] logs_tail_max`) → `docker rm -f`. The captured
+output and the real exit code (including non-zero) appear in
+`GET /v1/exec/{job_id}` and `GET /v1/exec/{job_id}/stream`. Output is also
+captured before removal on TTL expiry and on `DELETE /v1/exec/{job_id}`.
+
+Hardening on every run container:
+- `[run]` limits: `memory` (512m), `cpus` (1.0), `pids_limit` (256),
+  `read_only` (false).
+- Always `--cap-drop ALL --security-opt no-new-privileges`.
+- Labels `dockerctl.owner=dockerctl` and `dockerctl.job_id=<job_id>`.
+
+While alive, a run container is reachable by `GET /v1/logs` and
+`POST /v1/exec`, even without a `[containers]` pattern. That needs both the
+`dockerctl.owner=dockerctl` label and membership of an operable network,
+re-checked on every exec.
+
+Error codes:
+
+| Code | Status | Meaning |
+|---|---|---|
+| `scope_denied` | 403 | `network` is not operable |
+| `image_not_allowed` | 400 | the image is not allowlisted, or has no explicit tag |
+| `argv_not_allowed` | 400 | argv rejected by `[argv_rules]` |
+| `invalid_argument` | 400 | bad `ttl_s`, `env`, `workdir` or body shape |
+| `run_create_failed` | 503 | `docker create` failed |
+| `run_start_failed` | 503 | `docker start` failed; the container was removed and the job is `failed` |
+| `run_unavailable` | 503 | the daemon has no executor |
+| `daemon_busy` | 503 | the memory bound for job buffers is exhausted |
+
+Job-level `error_code` values: `run_ttl_expired` (state `lost`) and
+`run_failed` (`docker wait` failed or the container never started; state
+`lost`).
+

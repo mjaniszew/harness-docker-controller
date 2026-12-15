@@ -75,3 +75,41 @@ Docs: RUNBOOK section B (identity note), new RUNBOOK section M (approval flow + 
 Deferred, by decision:
 - `[auth] admin_keys` tier: there is no admin API surface to protect.
 - Per-key source-container binding: moves to task 09.
+
+## Task 02: `/v1/run` ephemeral container fix (RV-02, RV-18), 2026-12-15
+
+Production code changed:
+- `dockerctl/executor.py`
+  - New reusable seam methods: `create_container` (hardened argv), `start_container` (`RunStartFailed` + rm on failure), `capture_logs`, `inspect_labels`, `run_container_name`.
+  - `run_ephemeral` = create → start [→ finish].
+  - `finish_ephemeral` adds the `State.StartedAt` check and calls `on_output` before every `rm -f`.
+  - `real_docker_runner` decodes with `errors="replace"`.
+- `dockerctl/api.py`
+  - `_RunHandle`: run output goes into the job ring buffers.
+  - `/v1/run` accepts `network` (must be operable), `env` and `workdir`.
+  - Response `{job_id, container_id, container, network}`.
+  - Error codes `run_create_failed`, `run_start_failed` (job `failed`), `run_unavailable`, and job `error_code` `run_failed`.
+  - Memory admission for run buffers.
+  - Cancel captures logs before `rm`.
+  - Owned `dockerctl-run-<8hex>` containers (owner label + operable membership) can be addressed by logs and exec.
+- `dockerctl/jobs.py`: new terminal state `failed`.
+- `dockerctl/config.py`: optional `[run]` section (`memory`, `cpus`, `pids_limit`, `read_only`). Every run also gets `--cap-drop ALL` and `--security-opt no-new-privileges`.
+- `dockerctl/dockerctl.py`: the contract fake runner answers `start` and the StartedAt probe.
+- `config/dockerctl.example.ini`: `[run]` example.
+
+Tests:
+- RV-02/18 xfail markers removed, plus 19 new DoD tests and 4 config-loader tests.
+- Intentionally changed:
+  - contract row 41: a smuggled network is now rejected with 403, not ignored.
+  - the `/v1/run` 202 key set (`test_run_logs_jobs`, `test_client_lib`).
+  - `test_epi_overwrite`: a wait failure after start is `run_failed`.
+
+E2E: 06b becomes a real verdict; new 06c (exit 3 + stderr) and 06d (live logs/exec, cancel, removal). The extra image tags are made with `docker commit` (no build cache).
+
+Docs: RUNBOOK section N, OVERVIEW run bullet.
+
+Decisions:
+- `create` + `start` rather than `run -d`, so task 03 can reuse it.
+- Output is captured after exit (live streaming is task 06).
+- The label stays `dockerctl.job_id`, because the reconciler keys on it.
+- No `[run] max_ttl_s`: `[limits] run_ttl_cap_s` already is the cap.

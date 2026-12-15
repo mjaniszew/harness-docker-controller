@@ -33,6 +33,8 @@ SHARED = os.environ.get("E2E_SHARED", "/e2e-shared")
 TARGET = os.environ.get("E2E_TARGET", "dctl-e2e-target")
 OUTSIDER = os.environ.get("E2E_OUTSIDER", "dctl-e2e-outsider")
 RUN_IMAGE = os.environ.get("E2E_RUN_IMAGE", "dctl-e2e-alpine:1")
+EXIT3_IMAGE = os.environ.get("E2E_EXIT3_IMAGE", "dctl-e2e-alpine:exit3")
+SLEEPER_IMAGE = os.environ.get("E2E_SLEEPER_IMAGE", "dctl-e2e-alpine:sleeper")
 
 
 def token():
@@ -240,25 +242,81 @@ def s06a_run():
     if s == 202 and isinstance(b, dict):
         save("run_job_id", b.get("job_id"))
         save("run_container_id", b.get("container_id"))
+    ok_shape = s == 202 and isinstance(b, dict) and set(b) == {"job_id", "container_id", "container", "network"}
     time.sleep(2)
     out("-- job status 2s after create:")
     if s == 202:
         req("GET", "/v1/exec/%s" % b.get("job_id"))
     req("GET", "/v1/jobs")
-    verdict("06a", s == 202, "run accepted status=%s body=%s" % (s, b))
+    verdict("06a", ok_shape, "run accepted status=%s body=%s" % (s, b))
+
+
+def _stream_text(job_id):
+    """(status, {stream: concatenated data}, last event) of a job stream."""
+    s, b = req("GET", "/v1/exec/%s/stream" % job_id)
+    data = {"stdout": "", "stderr": ""}
+    last = None
+    for line in str(b).splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        last = ev
+        if ev.get("stream") in data:
+            data[ev["stream"]] += ev.get("data", "")
+    return s, data, last
 
 
 def s06b_run_after_ttl():
-    header("06b /v1/run job state after the TTL elapsed")
+    header("06b /v1/run job: real state, exit code and captured output")
     jid = load("run_job_id")
-    s, b = req("GET", "/v1/exec/%s" % jid)
-    s2, b2 = req("GET", "/v1/exec/%s/stream" % jid)
+    s, b = poll_job(jid, deadline_s=20)
+    ss, data, last = _stream_text(jid)
     req("GET", "/v1/jobs")
-    state = b.get("state") if isinstance(b, dict) else None
-    out("")
-    out("OBSERVATION 06: job state after ttl = %r, exit_code=%r, stream has marker=%s"
-        % (state, (b or {}).get("exit_code") if isinstance(b, dict) else None,
-           "run-marker-e2e" in str(b2)))
+    st = b if isinstance(b, dict) else {}
+    ok = st.get("state") == "exited" and st.get("exit_code") == 0 and "run-marker-e2e" in data["stdout"]
+    verdict("06b", ok, "state=%r exit_code=%r stdout=%r terminal=%s" % (
+        st.get("state"), st.get("exit_code"), data["stdout"].strip(), last))
+
+
+def s06c_run_nonzero_exit():
+    header("06c /v1/run with an image whose entrypoint writes stderr and exits 3 (%s)" % EXIT3_IMAGE)
+    s, b = req("POST", "/v1/run", {"image": EXIT3_IMAGE, "argv": ["echo", "x"], "ttl_s": 20})
+    if s != 202:
+        verdict("06c", False, "run not accepted: %s %s" % (s, b))
+        return
+    ps, pb = poll_job(b["job_id"], deadline_s=20)
+    ss, data, last = _stream_text(b["job_id"])
+    st = pb if isinstance(pb, dict) else {}
+    ok = st.get("state") == "exited" and st.get("exit_code") == 3 and "err-marker" in data["stderr"] \
+        and isinstance(last, dict) and last.get("exit_code") == 3
+    verdict("06c", ok, "state=%r exit_code=%r stderr=%r terminal=%s" % (
+        st.get("state"), st.get("exit_code"), data["stderr"].strip(), last))
+
+
+def s06d_run_alive_reachable():
+    header("06d a live /v1/run container is reachable via /v1/logs and /v1/exec, then cancelled (%s)" % SLEEPER_IMAGE)
+    s, b = req("POST", "/v1/run", {"image": SLEEPER_IMAGE, "argv": ["echo", "x"], "ttl_s": 60})
+    if s != 202:
+        verdict("06d", False, "run not accepted: %s %s" % (s, b))
+        return
+    name = b.get("container")
+    save("sleeper_container", name)
+    time.sleep(3)
+    ls, lb = req("GET", "/v1/logs?container=%s&tail=20" % name)
+    alive = ls == 200 and "alive" in json.dumps(lb)
+    es, eb = req("POST", "/v1/exec", {"container": name, "argv": ["cat", "/etc/hostname"]})
+    exec_ok = False
+    if es == 202:
+        ps, pb = poll_job(eb["job_id"], deadline_s=20)
+        exec_ok = isinstance(pb, dict) and pb.get("state") == "exited" and pb.get("exit_code") == 0
+    cs, cb = req("DELETE", "/v1/exec/%s" % b["job_id"])
+    cancelled = cs == 200 and isinstance(cb, dict) and cb.get("state") == "cancelled"
+    ss, data, last = _stream_text(b["job_id"])
+    verdict("06d", alive and exec_ok and cancelled and "alive" in data["stdout"],
+            "logs=%s alive=%s; exec cat /etc/hostname ok=%s; cancel=%s %s; captured stdout=%r" % (
+                ls, alive, exec_ok, cs, (cb or {}).get("state") if isinstance(cb, dict) else cb,
+                data["stdout"].strip()))
 
 
 def s07a_compose_restart():
@@ -387,6 +445,8 @@ SCENARIOS = {
     "05": s05_logs,
     "06a": s06a_run,
     "06b": s06b_run_after_ttl,
+    "06c": s06c_run_nonzero_exit,
+    "06d": s06d_run_alive_reachable,
     "07a": s07a_compose_restart,
     "07b": s07b_after_restart,
     "08": s08_confirm,

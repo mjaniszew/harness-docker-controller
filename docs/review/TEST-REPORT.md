@@ -167,3 +167,26 @@ Real Docker e2e (`tests/e2e/run_e2e.sh`, logs in `docs/review/e2e/`):
 | 08c | n/a | PASS: `docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve <id>`, then token 201, a second token 403, and compose down 202 (harness removed) |
 
 Every other scenario is unchanged (06 is still BUG-CONFIRMED and is task 02's job). Cleanup leaves nothing behind.
+
+## 6. Task 02: `/v1/run` ephemeral container fix (2026-12-15)
+
+RED (`--runxfail`, before implementing): 6 failed. The markers were removed and DoD tests added, giving 25 failing tests in the RED commit.
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| task-02 targeted tests (RV-02/18, config loader, contract run/client/exec flow) | 58 passed |
+| `pytest tests` (stub docker) | 272 passed, 3 skipped, 50 xfailed |
+| `pytest tests` (no docker binary) | 267 passed, 5 failed (RV-19, unchanged), 3 skipped, 50 xfailed |
+
+Real Docker e2e (`tests/e2e/run_e2e.sh`):
+
+| # | Before | After task 02 |
+|---|---|---|
+| 06 (host) | BUG: events `create destroy`, never started | PASS: events `create start die destroy` |
+| 06a | 202 `{container_id, job_id}` | PASS: 202 `{job_id, container_id, container: dockerctl-run-94562a84, network: bob-harness-network}` |
+| 06b | `exited 0`, no output (fake success) | PASS: `exited`, exit 0, stdout `run-marker-e2e` in the stream |
+| 06c | n/a | PASS: an entrypoint that writes stderr and exits 3 gives exit_code 3, with `err-marker` on the stderr stream |
+| 06d | n/a | PASS: a live run container gives `/v1/logs` 200 ("alive") and `/v1/exec cat /etc/hostname` exit 0; cancel gives `cancelled`, the output is captured, and the host confirms the container was removed |
+
+Scenarios 01–05 and 07–10 are unchanged and all pass. Cleanup removed every container, network, temp dir and image tag (`dctl-e2e-alpine:1`, `:exit3`, `:sleeper`).
