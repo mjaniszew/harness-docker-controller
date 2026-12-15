@@ -1,0 +1,21 @@
+# dockerctl log rotation (task 05, RV-28) - installed by install.sh as
+# /etc/logrotate.d/dockerctl.
+#
+# Rename + create is safe: the daemon's audit writer and the confirm
+# IntentStore open their files PER WRITE (no long-lived handle), so a
+# truncate-in-place mode is not needed. Rotating confirm/*.jsonl drops old intents/tokens,
+# which fails closed (they are refused as confirm_expired).
+/var/lib/dockerctl/audit/*.jsonl
+/var/lib/dockerctl/confirm/*.jsonl
+/var/lib/dockerctl/watchdog/incidents.jsonl
+{
+    su root dockerctl
+    daily
+    maxsize 50M
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root dockerctl
+}

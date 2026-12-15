@@ -10,12 +10,13 @@ Type=oneshot
 ExecStart=/usr/local/bin/dockerctl-watchdog
 # environment pins (rendered by install.sh when paths differ)
 Environment=DOCKERCTL_STATE_DIR=/var/lib/dockerctl
-Environment=DOCKERCTL_COMPOSE_DIR=/opt/data/projects/bob-the-agent
-Environment=DOCKERCTL_AGENT_NAME=bob-the-agent
+# task 05: compose dir / agent service / container / project name are
+# written by install.sh (matching [compose] in dockerctl.ini)
+EnvironmentFile=-/etc/dockerctl/watchdog.env
 User=root
 Group=docker
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadOnlyPaths=/var/lib/dockerctl
+ReadWritePaths=/var/lib/dockerctl
