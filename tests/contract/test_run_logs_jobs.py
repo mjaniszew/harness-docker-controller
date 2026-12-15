@@ -92,7 +92,7 @@ def test_row26_run_returns_container_and_job(fake_daemon, contract_env):
     fake_daemon.ensure_started()
     st, body = post_run(fake_daemon, contract_env, IMG, ["true"])
     assert st == 202, (st, body)
-    assert set(body) == {"container_id", "job_id"}, body
+    assert set(body) == {"container_id", "job_id", "container", "network"}, body
     assert isinstance(body["container_id"], str) and body["container_id"]
     assert isinstance(body["job_id"], str) and body["job_id"]
     time.sleep(0.5)  # let the fake run finish before later tests use the caps
@@ -105,7 +105,7 @@ def test_row41_run_network_pinned_202_shape(fake_daemon, contract_env):
     fake_daemon.ensure_started()
     st, body = post_run(fake_daemon, contract_env, IMG, ["true"])
     assert st == 202, (st, body)
-    assert set(body) == {"container_id", "job_id"}, body
+    assert set(body) == {"container_id", "job_id", "container", "network"}, body
     time.sleep(0.5)
 
 
@@ -243,8 +243,8 @@ def test_zzz_exec_start_bucket(fake_daemon, contract_env):
 
 
 def post_run_smuggled_network(fake_daemon, contract_env, image, argv, network):
-    # POST /v1/run with a SMUGGLED "network" body key: the API must ignore
-    # it (pinning lives at the API layer, operable[0]).
+    # POST /v1/run with an explicit "network" body key (task 02: validated
+    # against operable; anything else is 403 scope_denied).
     body = {"image": image, "argv": argv, "network": network}
     return fake_daemon.client.request(
         "POST",
@@ -255,56 +255,36 @@ def post_run_smuggled_network(fake_daemon, contract_env, image, argv, network):
     )
 
 
-def test_row41_run_network_pinned_from_operable(fake_daemon, contract_env):
-    # Row 41 (BLOCKER): smuggled "network" body keys (host AND bridge) must
-    # be ignored; the create pinning is operable[0] == "testnet" (the fixture
-    # operable list is exactly ["testnet"]). Asserted on the daemon-side
-    # audit record + the FakeNetRunner create-argv surface.
+def test_row41_run_network_outside_operable_rejected(fake_daemon, contract_env):
+    # Row 41, task 02 (RV-18) INTENTIONAL INVERSION: a "network" body key is
+    # now a supported field and must be within [networks] operable. A
+    # smuggled host/bridge/default is REJECTED (403 scope_denied, no create)
+    # instead of silently ignored; an explicit operable network is used.
     fake_daemon.ensure_started()
     from dockerctl import dockerctl as dctl_mod
 
     audit_path = pathlib.Path(contract_env.state_dir) / "audit" / "audit.jsonl"
-    try:
-        prev_records = list(dctl_mod._fake_net_create_records())
-    except AttributeError:
-        prev_records = []  # RED state: the WP2 accessor does not exist yet
+    prev_records = list(dctl_mod._fake_net_create_records())
 
-    st, body = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], "host")
+    for bad in ("host", "bridge", "default"):
+        st, body = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], bad)
+        assert st == 403 and body["error"]["code"] == "scope_denied", (bad, st, body)
+    assert [r for r in dctl_mod._fake_net_create_records() if r not in prev_records] == []
+
+    st, body = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], "testnet")
     assert st == 202, (st, body)
-    assert set(body) == {"container_id", "job_id"}, body
-    st, body2 = post_run_smuggled_network(fake_daemon, contract_env, IMG, ["true"], "bridge")
-    assert st == 202, (st, body2)
-    assert set(body2) == {"container_id", "job_id"}, body2
+    assert set(body) == {"container_id", "job_id", "container", "network"}, body
+    assert body["network"] == "testnet", body
 
-    # Daemon-side audit 'request' rows (outcome ok) run rows carry
-    # networks (pinned §8.9) + target; the smuggled key must not leak.
-    rows = [
-        json.loads(ln)
-        for ln in audit_path.read_text().splitlines()
-        if ln.strip()
-    ]
-    run_rows = [
-        r
-        for r in rows
-        if r.get("endpoint") == "/v1/run"
-        and r.get("method") == "POST"
-        and r.get("outcome") == "ok"
-        and r.get("target") == IMG
-    ]
-    assert len(run_rows) >= 2, run_rows[-2:]
-    latest = run_rows[-1]
-    assert latest["networks"] == ["testnet"], latest
-    assert latest["target"] == IMG, latest
+    rows = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()]
+    run_rows = [r for r in rows if r.get("endpoint") == "/v1/run" and r.get("method") == "POST"
+                and r.get("outcome") == "ok" and r.get("target") == IMG]
+    assert run_rows and run_rows[-1]["networks"] == ["testnet"], run_rows[-1:]
 
-    # FakeNetRunner create-argv surface (module-level read-only accessor):
     new_records = [r for r in dctl_mod._fake_net_create_records() if r not in prev_records]
-    assert len(new_records) >= 2, new_records
-    for argv in new_records:
-        assert argv[:1] == ["create"], argv
-        assert "--network" in argv, argv
-        value = argv[argv.index("--network") + 1]
-        assert value == "testnet", argv
-        assert value not in {"host", "bridge", "default"}, argv
+    assert len(new_records) == 1, new_records
+    argv = new_records[0]
+    assert argv[:1] == ["create"] and argv[argv.index("--network") + 1] == "testnet", argv
 
 
 def test_row31_logs_follow_bounded_deadline(fake_daemon, contract_env):

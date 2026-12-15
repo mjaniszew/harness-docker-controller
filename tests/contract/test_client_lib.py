@@ -72,7 +72,7 @@ def test_client_run_flow_jobs_and_cancel(client):
     # and cancel/status round trip.
     status, body = client.run(image="bob-the-agent:1.0.4", argv=["true"])
     assert status == 202, (status, body)
-    assert set(body) == {"container_id", "job_id"}
+    assert set(body) == {"container_id", "job_id", "container", "network"}
 
     # A live sleep job so jobs() has a guaranteed-active member.
     status, exec_body = client.exec(["sleep", "30"], "bob-the-agent")

@@ -201,3 +201,30 @@ def test_config_rejects_bad_regex(tmp_path, caplog):
     assert cfg_outside.networks.operable == ["extra-net"]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "operable" in r.getMessage().lower()]
     assert warnings
+
+
+# ---- task 02: optional [run] section (limits for /v1/run containers) ----
+
+def test_run_section_defaults_when_absent(tmp_path):
+    from dockerctl.config import load_config
+
+    cfg = load_config(write_ini(tmp_path, "norun.ini", MINIMAL_INI))
+    assert (cfg.run.memory, cfg.run.cpus, cfg.run.pids_limit, cfg.run.read_only) == ("512m", "1.0", 256, False)
+
+
+def test_run_section_parsed(tmp_path):
+    from dockerctl.config import load_config
+
+    ini = MINIMAL_INI + "\n[run]\nmemory = 64m\ncpus = 0.5\npids_limit = 32\nread_only = true\n"
+    cfg = load_config(write_ini(tmp_path, "run.ini", ini))
+    assert (cfg.run.memory, cfg.run.cpus, cfg.run.pids_limit, cfg.run.read_only) == ("64m", "0.5", 32, True)
+
+
+@pytest.mark.parametrize("line", [
+    "memory = lots", "cpus = -1", "cpus = abc", "pids_limit = 0", "read_only = maybe", "max_ttl_s = 5",
+])
+def test_run_section_rejects_bad_values(tmp_path, line):
+    from dockerctl.config import ConfigError, load_config
+
+    with pytest.raises(ConfigError):
+        load_config(write_ini(tmp_path, "bad.ini", MINIMAL_INI + "\n[run]\n" + line + "\n"))
