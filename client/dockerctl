@@ -101,7 +101,8 @@ _SPEC = {
                     {"resume_from_stdout": "int", "resume_from_stderr": "int"}),
     "exec-cancel": ("DELETE /v1/exec/{id}", ["job_id"], {}),
     "run": ("POST /v1/run: ephemeral container in an operable network", ["image", "argv"],
-            {"ttl_s": "int", "network": "str", "env": "json", "workdir": "str"}),
+            {"ttl_s": "int", "network": "str", "env": "json", "workdir": "str",
+             "workspace": "str", "workspace_readonly": "flag"}),
     "logs": ("GET /v1/logs", ["container"],
              {"tail": "int", "since": "str", "follow": "flag"}),
     "compose": ("POST /v1/compose (pinned project)", ["action"],
@@ -112,7 +113,7 @@ _SPEC = {
     "container": ("GET /v1/containers/{name}", ["name"], {}),
     "sandbox-create": ("POST /v1/containers: create+start a sandbox", ["image"],
                        {"argv": "json", "env": "json", "workdir": "str", "network": "str",
-                        "name_suffix": "str"}),
+                        "name_suffix": "str", "workspace": "str", "workspace_readonly": "flag"}),
     "container-start": ("POST /v1/containers/{name}/start", ["name"], {}),
     "container-stop": ("POST /v1/containers/{name}/stop", ["name"], {}),
     "container-restart": ("POST /v1/containers/{name}/restart", ["name"], {}),
@@ -173,16 +174,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.command:
         parser.error("a subcommand is required (see --help)")
-    if not (args.base_url and args.base_url.strip()):
-        parser.error("--base-url is required when env DOCKERCTL_BASE_URL is "
-                     "unset")
-
-    client = DockerCtlClient(
-        args.base_url,
-        secrets_dir=args.secrets_dir,
-        token=args.token,
-        ca_file=args.ca_file,
-        **_client_kwargs(args))
+    try:
+        client = DockerCtlClient(
+            args.base_url or None,
+            secrets_dir=args.secrets_dir,
+            token=args.token,
+            ca_file=args.ca_file,
+            **_client_kwargs(args))
+    except DockerCtlClientError as exc:
+        parser.error(str(exc))
 
     try:
         result = _call(client, args)

@@ -43,6 +43,7 @@ import uuid
 
 DEFAULT_SECRETS_TOKEN_PATH = "/run/secrets/dockerctl/token"
 DEFAULT_SECRETS_CA_PATH = "/run/secrets/dockerctl/ca.crt"
+DEFAULT_SECRETS_BASE_URL_PATH = "/run/secrets/dockerctl/base_url"
 _MUTATING = ("POST", "DELETE", "PUT", "PATCH")
 
 _TIMEOUT_EXCEPTIONS = (socket.timeout, TimeoutError)
@@ -179,6 +180,23 @@ class DockerCtlClient:
     def __init__(self, base_url, secrets_dir=None, token=None, ca_file=None,
                  timeout_s=10.0, max_retries=2, backoff_s=0.5,
                  backoff_max_s=8.0):
+        if not base_url:
+            # task 09: env-free config for agents whose child processes get a
+            # filtered environment - the deployment publishes base_url next to
+            # the token and CA in the read-only secrets dir
+            candidates = []
+            if secrets_dir:
+                candidates.append(os.path.join(str(secrets_dir), "base_url"))
+            candidates.append(DEFAULT_SECRETS_BASE_URL_PATH)
+            for path in candidates:
+                base_url = _read_stripped_file(path)
+                if base_url:
+                    break
+        if not base_url:
+            raise DockerCtlClientError(
+                "no daemon base URL: pass base_url, set DOCKERCTL_BASE_URL, or provide "
+                "<secrets_dir>/base_url (%s)" % DEFAULT_SECRETS_BASE_URL_PATH,
+                code="no_base_url")
         base = str(base_url)
         if base.endswith("/"):
             base = base[:-1]
@@ -374,10 +392,13 @@ class DockerCtlClient:
                             idempotency_key=self._key(idempotency_key))
 
     def run(self, image, argv, ttl_s=None, network=None, env=None, workdir=None,
-            idempotency_key=None):
+            workspace=None, workspace_readonly=None, idempotency_key=None):
+        """workspace: a project path as THIS container sees it (e.g.
+        /app/projects/foo), bind-mounted at /workspace in the run container."""
         return self._mutate("POST", "/v1/run", self._drop_none(
             {"image": image, "argv": list(argv), "ttl_s": ttl_s, "network": network,
-             "env": env, "workdir": workdir}), idempotency_key)
+             "env": env, "workdir": workdir, "workspace": workspace,
+             "workspace_readonly": workspace_readonly}), idempotency_key)
 
     def logs(self, container, tail=None, since=None, follow=False, timeout_s=None):
         query = self._drop_none({"container": container, "tail": tail, "since": since,
@@ -407,10 +428,12 @@ class DockerCtlClient:
         return self.request("GET", "/v1/containers/%s" % self._q(name))
 
     def sandbox_create(self, image, argv=None, env=None, workdir=None, network=None,
-                       name_suffix=None, idempotency_key=None):
+                       name_suffix=None, workspace=None, workspace_readonly=None,
+                       idempotency_key=None):
         return self._mutate("POST", "/v1/containers", self._drop_none(
             {"image": image, "argv": list(argv) if argv is not None else None, "env": env,
-             "workdir": workdir, "network": network, "name_suffix": name_suffix}),
+             "workdir": workdir, "network": network, "name_suffix": name_suffix,
+             "workspace": workspace, "workspace_readonly": workspace_readonly}),
             idempotency_key)
 
     def container_start(self, name, idempotency_key=None):

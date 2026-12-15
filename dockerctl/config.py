@@ -57,6 +57,8 @@ SECTIONS = {
     # task 02: optional limits for dockerctl-created (/v1/run) containers;
     # the TTL cap stays [limits] run_ttl_cap_s (no second knob)
     "run": {"memory", "cpus", "pids_limit", "read_only"},
+    # task 09: host workspace that sandboxes/runs may bind at /workspace
+    "sandbox": {"workspace_root", "workspace_container_root"},
 }
 
 _RUN_DEFAULTS = {"memory": "512m", "cpus": "1.0", "pids_limit": 256, "read_only": False}
@@ -446,6 +448,25 @@ def _build_run(parser):
     return SimpleNamespace(**values)
 
 
+def _build_sandbox(parser):
+    if not parser.has_section("sandbox"):
+        return SimpleNamespace(workspace_root="", workspace_container_root="")
+    _check_keys("sandbox", parser)
+    raw = dict(parser["sandbox"])
+    root = str(raw.get("workspace_root", "")).strip()
+    view = str(raw.get("workspace_container_root", "")).strip()
+    if root:
+        from .compose_scope import path_is_forbidden
+        if not os.path.isabs(root):
+            raise ConfigError("[sandbox] workspace_root must be an absolute host path")
+        if path_is_forbidden(root):
+            raise ConfigError("[sandbox] workspace_root %r is a forbidden host path" % root)
+    if view and not os.path.isabs(view):
+        raise ConfigError("[sandbox] workspace_container_root must be absolute")
+    return SimpleNamespace(workspace_root=os.path.normpath(root) if root else "",
+                           workspace_container_root=os.path.normpath(view) if view else "")
+
+
 def _build_argv_rules(parser):
     if not parser.has_section("argv_rules"):
         return ArgvRules()
@@ -472,4 +493,5 @@ def load_config(path):
         images=_build_images(parser),
         argv_rules=_build_argv_rules(parser),
         run=_build_run(parser),
+        sandbox=_build_sandbox(parser),
     )

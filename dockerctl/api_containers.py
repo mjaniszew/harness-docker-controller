@@ -253,6 +253,9 @@ class ApiContainers:
                 raise ApiError(400, "argv_not_allowed", str(exc))
         env = _parse_run_env(body.get("env"))
         workdir = _parse_run_workdir(body.get("workdir"))
+        mounts = self._resolve_workspace(body)
+        if mounts and not workdir:
+            workdir = self.WORKSPACE_TARGET
         operable = [str(n) for n in (self._cfg.networks.operable or [])]
         network = body.get("network", operable[0] if operable else "")
         if network not in operable:
@@ -269,7 +272,8 @@ class ApiContainers:
             cid = self._executor.create_container(
                 image=image, argv=argv or [], network=network, name=name, alias=name,
                 labels={_OWNER_LABEL: _OWNER_VALUE, "dockerctl.kind": "sandbox"},
-                limits=getattr(self._cfg, "run", None), env=env, workdir=workdir)
+                limits=getattr(self._cfg, "run", None), env=env, workdir=workdir,
+                mounts=mounts)
         except ExecutorError as exc:
             raise ApiError(503, "run_create_failed", str(exc))
         try:

@@ -219,7 +219,7 @@ class DockerExecutor:
         return DEFAULT_RUN_LIMITS[key] if value is None else value
 
     def create_container(self, *, image, argv, network, name, labels=None,
-                         limits=None, env=None, workdir=None, alias=None):
+                         limits=None, env=None, workdir=None, alias=None, mounts=None):
         """docker create with the hardened flag set; returns the container id.
         Every flag precedes the image; argv tokens follow it verbatim."""
         create_argv = ["create", "--name", str(name), "--network", str(network)]
@@ -237,6 +237,10 @@ class DockerExecutor:
         create_argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
         for key, value in (env or {}).items():
             create_argv += ["--env", "%s=%s" % (key, value)]
+        # task 09: validated workspace bind (source/target already checked by the API)
+        for source, target, readonly in (mounts or ()):
+            spec = "type=bind,source=%s,target=%s" % (source, target)
+            create_argv += ["--mount", spec + (",readonly" if readonly else "")]
         if workdir:
             create_argv += ["--workdir", str(workdir)]
         create_argv += [str(image), *[str(tok) for tok in argv]]
@@ -329,7 +333,7 @@ class DockerExecutor:
 
     def run_ephemeral(self, *, image, argv, network, ttl_s, owner, job_id,
                       wait_for_exit=True, limits=None, env=None, workdir=None,
-                      on_output=None, logs_tail=1000):
+                      on_output=None, logs_tail=1000, mounts=None):
         """validate -> create -> start [-> wait -> logs -> rm -f]; returns
         (container_id, job_id). A start failure removes the container and
         raises RunStartFailed (never a fake exit 0)."""
@@ -337,7 +341,7 @@ class DockerExecutor:
         self.validate_ttl(ttl_s)
         cid = self.create_ephemeral(
             image=image, argv=argv, network=network, owner=owner, job_id=job_id,
-            limits=limits, env=env, workdir=workdir,
+            limits=limits, env=env, workdir=workdir, mounts=mounts,
         )
         self.start_container(cid)
         if wait_for_exit:
@@ -349,12 +353,12 @@ class DockerExecutor:
         return "dockerctl-run-%s" % str(job_id)[:8]
 
     def create_ephemeral(self, *, image, argv, network, owner, job_id,
-                         limits=None, env=None, workdir=None):
+                         limits=None, env=None, workdir=None, mounts=None):
         name = self.run_container_name(job_id)
         return self.create_container(
             image=image, argv=argv, network=network, name=name, alias=name,
             labels={"dockerctl.owner": owner, "dockerctl.job_id": job_id},
-            limits=limits, env=env, workdir=workdir,
+            limits=limits, env=env, workdir=workdir, mounts=mounts,
         )
 
     def finish_ephemeral(self, cid, ttl_s=None, on_output=None, logs_tail=1000):

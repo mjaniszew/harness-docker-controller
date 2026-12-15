@@ -55,17 +55,26 @@ def _out(res):
 
 
 class _Gate:
-    """Maps the daemon confirm gate onto pydantic-ai deferred approvals."""
+    """Maps the daemon confirm gate onto pydantic-ai deferred approvals.
 
-    def __init__(self, client):
+    approval_mode="defer" (default): raise ApprovalRequired (the run ends with
+    DeferredToolRequests). approval_mode="return": for harnesses that cannot
+    resume deferred approvals, return {needs_host_approval, intent_id,
+    approve_command} as the tool result; once the host has approved, calling
+    the same tool again with that intent_id redeems it and executes."""
+
+    def __init__(self, client, approval_mode="defer"):
+        if approval_mode not in ("defer", "return"):
+            raise ValueError("approval_mode must be 'defer' or 'return'")
         self.client = client
+        self.approval_mode = approval_mode
         self.pending = {}  # tool_call_id -> intent_id (in-process resume fallback)
 
-    def call(self, ctx, op, fn, **kwargs):
+    def call(self, ctx, op, fn, intent_id=None, **kwargs):
         key = ctx.tool_call_id or None
-        if ctx.tool_call_approved:
+        if ctx.tool_call_approved or intent_id:
             meta = getattr(ctx, "tool_call_metadata", None) or {}
-            intent_id = meta.get("intent_id") or self.pending.get(key)
+            intent_id = intent_id or meta.get("intent_id") or self.pending.get(key)
             if not intent_id:
                 return {"ok": False, "error": {"code": "no_intent",
                                                "message": "approved call has no intent id"}}
@@ -82,6 +91,12 @@ class _Gate:
         if res.status == 403 and (res.error or {}).get("code") == "confirm_required":
             intent_id = ((res.error or {}).get("fields") or {}).get("intent_id")
             self.pending[key] = intent_id
+            if self.approval_mode == "return":
+                return {"ok": False, "needs_host_approval": True, "intent_id": intent_id,
+                        "op": op,
+                        "approve_command": "dockerctl-confirm approve %s" % intent_id,
+                        "next": "ask the user to have a host operator run approve_command, "
+                                "then call this tool again with intent_id=%s" % intent_id}
             raise ApprovalRequired(metadata={
                 "intent_id": intent_id,
                 "op": op,
@@ -90,10 +105,10 @@ class _Gate:
         return _out(res)
 
 
-def dockerctl_toolset(client) -> FunctionToolset:
+def dockerctl_toolset(client, approval_mode="defer") -> FunctionToolset:
     """FunctionToolset exposing every dockerctl capability as a tool."""
     ts = FunctionToolset()
-    gate = _Gate(client)
+    gate = _Gate(client, approval_mode=approval_mode)
 
     @ts.tool
     def docker_health(ctx: RunContext[Any]) -> dict:
@@ -128,9 +143,10 @@ def dockerctl_toolset(client) -> FunctionToolset:
 
     @ts.tool
     def run_ephemeral(ctx: RunContext[Any], image: str, argv: list[str], ttl_s: int = 300,
-                      network: Optional[str] = None) -> dict:
-        """Start a throwaway container (removed when it exits); output via the job stream."""
-        return _out(client.run(image, argv, ttl_s=ttl_s, network=network,
+                      network: Optional[str] = None, workspace: Optional[str] = None) -> dict:
+        """Start a throwaway container (removed when it exits); output via the job stream.
+        workspace: a project path as you see it (e.g. /app/projects/x), mounted at /workspace."""
+        return _out(client.run(image, argv, ttl_s=ttl_s, network=network, workspace=workspace,
                                idempotency_key=ctx.tool_call_id or None))
 
     @ts.tool
@@ -140,9 +156,13 @@ def dockerctl_toolset(client) -> FunctionToolset:
 
     @ts.tool
     def create_sandbox(ctx: RunContext[Any], image: str, argv: Optional[list[str]] = None,
-                       name_suffix: Optional[str] = None) -> dict:
-        """Create and start a long-lived sandbox container on your network."""
+                       name_suffix: Optional[str] = None, workspace: Optional[str] = None,
+                       workspace_readonly: bool = False) -> dict:
+        """Create and start a sandbox container on your network. workspace: a project path
+        as you see it (e.g. /app/projects/x), mounted at /workspace (its working dir)."""
         return _out(client.sandbox_create(image, argv=argv, name_suffix=name_suffix,
+                                          workspace=workspace,
+                                          workspace_readonly=workspace_readonly or None,
                                           idempotency_key=ctx.tool_call_id or None))
 
     @ts.tool
@@ -161,19 +181,22 @@ def dockerctl_toolset(client) -> FunctionToolset:
         return _out(client.container_restart(name, idempotency_key=ctx.tool_call_id or None))
 
     @ts.tool
-    def remove_container(ctx: RunContext[Any], name: str) -> dict:
+    def remove_container(ctx: RunContext[Any], name: str, intent_id: Optional[str] = None) -> dict:
         """Remove a container. Sandboxes are removed directly; configured containers need host approval."""
-        return gate.call(ctx, "containers.delete", client.container_delete, name=name)
+        return gate.call(ctx, "containers.delete", client.container_delete, intent_id=intent_id,
+                         name=name)
 
     @ts.tool
-    def recreate_container(ctx: RunContext[Any], name: str, image: Optional[str] = None) -> dict:
+    def recreate_container(ctx: RunContext[Any], name: str, image: Optional[str] = None, intent_id: Optional[str] = None) -> dict:
         """Recreate a compose service (optionally with a new image; may need host approval)."""
-        return gate.call(ctx, "compose.up", client.container_recreate, name=name, image=image)
+        return gate.call(ctx, "compose.up", client.container_recreate, intent_id=intent_id,
+                         name=name, image=image)
 
     @ts.tool
-    def compose(ctx: RunContext[Any], action: str, service: Optional[str] = None) -> dict:
+    def compose(ctx: RunContext[Any], action: str, service: Optional[str] = None, intent_id: Optional[str] = None) -> dict:
         """Run a compose action on the pinned project (up/build/restart/logs/down; some need approval)."""
-        return gate.call(ctx, "compose.%s" % action, client.compose, action=action, service=service)
+        return gate.call(ctx, "compose.%s" % action, client.compose, intent_id=intent_id,
+                         action=action, service=service)
 
     @ts.tool
     def restart_self(ctx: RunContext[Any]) -> dict:
@@ -186,9 +209,9 @@ def dockerctl_toolset(client) -> FunctionToolset:
         return out
 
     @ts.tool
-    def update_self(ctx: RunContext[Any], image: str) -> dict:
+    def update_self(ctx: RunContext[Any], image: str, intent_id: Optional[str] = None) -> dict:
         """Deploy a new image of yourself (host approval; automatic rollback if unhealthy)."""
-        return gate.call(ctx, "self.update", client.self_update, image=image)
+        return gate.call(ctx, "self.update", client.self_update, intent_id=intent_id, image=image)
 
     return ts
 
@@ -198,10 +221,11 @@ class DockerCtl(AbstractCapability[Any]):
     """Capability bundling the dockerctl toolset + usage instructions."""
 
     client: Any = None
+    approval_mode: str = "defer"
     _toolset: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        self._toolset = dockerctl_toolset(self.client)
+        self._toolset = dockerctl_toolset(self.client, approval_mode=self.approval_mode)
 
     def get_toolset(self):
         return self._toolset

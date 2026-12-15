@@ -3,6 +3,7 @@
 import datetime
 import hashlib
 import json
+import os
 import math
 import re
 import threading
@@ -1004,6 +1005,54 @@ class Api(ApiContainers, ApiComposeConfirm):
                     break
                 handle.wait_terminal(remaining)
 
+    # ---- task 09: validated workspace bind for runs/sandboxes ----
+
+    WORKSPACE_TARGET = "/workspace"
+
+    def _resolve_workspace(self, body):
+        """body {workspace, workspace_readonly} -> [(host_path, '/workspace', ro)]
+        or None. The agent names a path as IT sees it (under
+        [sandbox] workspace_container_root, or relative to it); the daemon
+        maps it to [sandbox] workspace_root on the host and refuses escapes,
+        symlinks out of the root and forbidden paths."""
+        from .compose_scope import path_is_forbidden
+
+        ws = body.get("workspace")
+        readonly = body.get("workspace_readonly", False)
+        if ws is None:
+            return None
+        if (not isinstance(ws, str) or not ws.strip() or any(c in ws for c in ",\n\x00")):
+            raise ApiError(400, "invalid_argument",
+                           "workspace must be a path without ',', newlines or NUL")
+        if not isinstance(readonly, bool):
+            raise ApiError(400, "invalid_argument", "workspace_readonly must be a boolean")
+        sandbox = getattr(self._cfg, "sandbox", None)
+        root = str(getattr(sandbox, "workspace_root", "") or "")
+        view = str(getattr(sandbox, "workspace_container_root", "") or "")
+
+        def deny(msg):
+            raise ApiError(403, "scope_denied", msg, fields={"key": "workspace"})
+
+        if not root:
+            deny("no [sandbox] workspace_root is configured on the daemon")
+        if os.path.isabs(ws):
+            if not view:
+                deny("absolute workspace paths need [sandbox] workspace_container_root")
+            rel = os.path.relpath(os.path.normpath(ws), view)
+        else:
+            rel = os.path.normpath(ws)
+        if rel == ".." or rel.startswith("../") or os.path.isabs(rel):
+            deny("workspace %r is outside the shared workspace root" % ws)
+        real = os.path.realpath(os.path.join(root, rel))
+        real_root = os.path.realpath(root)
+        if not (real == real_root or real.startswith(real_root.rstrip("/") + "/")) \
+                or path_is_forbidden(real):
+            deny("workspace %r resolves outside the shared workspace root" % ws)
+        if not os.path.isdir(real):
+            raise ApiError(400, "invalid_argument",
+                           "workspace %r does not exist (as seen by the daemon)" % ws)
+        return [(real, self.WORKSPACE_TARGET, readonly)]
+
     def _run_logs_tail(self):
         return int(getattr(self._cfg.limits, "logs_tail_max", 1000) or 1000)
 
@@ -1029,6 +1078,9 @@ class Api(ApiContainers, ApiComposeConfirm):
             ttl_s = ttl_raw
         env = _parse_run_env(body.get("env"))
         workdir = _parse_run_workdir(body.get("workdir"))
+        mounts = self._resolve_workspace(body)
+        if mounts and not workdir:
+            workdir = self.WORKSPACE_TARGET
 
         # Network (task 02, RV-18): optional body field, must be one of the
         # [networks] operable networks; default operable[0]. Anything else
@@ -1092,6 +1144,7 @@ class Api(ApiContainers, ApiComposeConfirm):
                 limits=getattr(self._cfg, "run", None),
                 env=env,
                 workdir=workdir,
+                mounts=mounts,
             )
         except ImageNotAllowed as exc:
             _fail("lost", "image_not_allowed", exc)

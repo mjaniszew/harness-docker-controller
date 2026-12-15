@@ -584,7 +584,16 @@ def main(argv=None):
     except Exception as exc:
         _stderr_event("boot_failed", error=repr(exc))
         return 5
-    return daemon.start()
+    try:
+        return daemon.start()
+    except OSError as exc:
+        # task 09 (RV-27): e.g. EADDRNOTAVAIL when a gateway IP is not
+        # present in this network namespace (Docker Desktop host process,
+        # container without network_mode: host)
+        _stderr_event("boot_bind_failed", error=str(exc), errno=getattr(exc, "errno", None),
+                      hint="run on the host network namespace that owns the accept_from "
+                           "gateway IPs (container: network_mode: host)")
+        return 6
 
 
 if __name__ == "__main__":
