@@ -104,3 +104,45 @@ Not covered:
 | normal `tests/review` | **65 xfailed**, 0 xpassed, 0 errors (4.3 s) |
 | full suite `tests`, no docker stub | 219 passed, 5 failed, 3 skipped, 65 xfailed. The 5 failures are the baseline RV-19 tests (no `docker` binary), unchanged from section 1 |
 | full suite `tests`, stub docker on PATH | **224 passed, 3 skipped, 65 xfailed** (51.3 s) |
+
+## 3. Real end-to-end test on Docker (tests/e2e)
+
+Command: `tests/e2e/run_e2e.sh` (ran twice on 2026-12-15 with identical results). Per-scenario
+request/response logs are in `docs/review/e2e/` (bearer token redacted to a 6-char prefix; the
+audit log's `identity` is a sha256 of the key, not the key).
+
+Topology:
+- The daemon runs from this repo (read-only) in a throwaway `python:3.13-slim` container with
+  `--network host` (the Docker Desktop VM namespace), `/var/run/docker.sock`, and docker CLI/compose
+  binaries copied out of `docker:cli`.
+- It bound only the bridge gateway of `bob-harness-network`: `listeners: ["172.21.0.1"]`.
+- A harness container on that network runs the real `client/` CLI and Python client against a
+  sibling target container.
+- An outsider container sits on a different bridge.
+- No `DOCKERCTL_FAKE_NET` hooks were used, and `allow_loopback=false`.
+
+| # | Scenario | Result | Evidence |
+|---|---|---|---|
+| 01 | health + version | PASS | `health=200 {'status':'ok'}; version=200 {'version':'0.1.0','api':'1'}` |
+| 02 | bad / missing / malformed token | PASS | `[401, 401, 401] unauthorized` |
+| 03 | real client CLI + Python client (health, jobs) | PASS | `cli rc=[0,0]; lib health.ok=True jobs.ok=True` |
+| 04 | exec into a sibling + status + stream | PASS | `uname -a` / `echo hi`: `exited exit=0`, output streamed |
+| 05 | logs tail + follow | PASS | `tick 0..3`; follow gave 2 chunks in 3.1 s |
+| 06 | `/v1/run` ephemeral container | **BUG CONFIRMED (RV-02)** | host `docker events`: `create`, `destroy`, never `start`; API reported `exited exit_code=0`, no output |
+| 07 | compose restart of the harness's own project (self-restart) | PASS | `StartedAt 10:48:06Z -> 10:48:31Z`, same container id |
+| 08 | confirm gate: the agent approves its own intent | **BUG CONFIRMED (RV-01)** | `down=403 confirm_required; approve(agent token)=200; token=201` |
+| 08b | the self-approved token is consumed | **BUG CONFIRMED (RV-01)** | `compose down -> 202`; the harness container was removed with no host approval |
+| 09 | out-of-scope / off-network targets, shell argv | PASS | `scope_denied` (allowlist, membership), `argv_not_allowed` |
+| 10 | request from a non-member network | PASS | `403 source_network_denied` before auth, recorded in the audit log |
+
+Cleanup (`docs/review/e2e/99-cleanup.log`) leaves no e2e containers, networks, images, volumes or temp dir.
+The user's pre-existing containers and networks were not touched.
+
+## 4. Verification summary (2026-12-15, by the coordinator, throwaway container)
+
+| Run | Result |
+|---|---|
+| `pytest tests/review` | 65 xfailed |
+| `pytest --runxfail tests/review` | 65 failed (each for its defect) |
+| `pytest tests` (no docker binary) | 219 passed, 5 failed (RV-19 tests, same as baseline), 3 skipped, 65 xfailed |
+| `pytest tests` (stub docker on PATH) | 224 passed, 3 skipped, 65 xfailed |

@@ -62,3 +62,6 @@ DESIGN-PROPOSALS.md in the project results dir.
 Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
 file list was never delivered; audit rotation currently relies on host
 logrotate configuration by the operator. See P4-summary.md.
+
+Review (2026-12-15): architecture/code review, requirements gap, test report and
+e2e evidence live in `docs/review/`; follow-up tasks in `docs/tasks/README.md`.
