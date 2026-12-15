@@ -1,107 +1,113 @@
 #!/usr/bin/env python3
-"""dockerctl-confirm — host-side approve CLI (open-question 3 default).
+"""dockerctl-confirm: the host-side approval CLI for the confirm gate.
 
-Flow: the agent POSTs /v1/confirm (intent -> pending_approval); a human on
-the host approves the pending intent with:
+Flow:
+1. A dangerous op (e.g. compose down) returns `403 confirm_required` with
+   `fields.intent_id`, and the intent is recorded as pending.
+2. On the host, an operator inspects and decides:
 
-    dockerctl-confirm approve <intent_id>
+       dockerctl-confirm list
+       dockerctl-confirm approve <intent_id>
+       dockerctl-confirm reject  <intent_id>
 
-The helper talks to the daemon over its pinned HTTPS endpoint using the
-host-side CA + an `[auth]` key from the daemon config (read 0600 on the
-host, never mounted into containers). Single-writer: the approval flock is
-acquired non-blocking — a concurrent helper invocation SKIPS (exit 3),
-never double-approves (SS8.7 single-writer discipline). Stdlib only.
+3. The agent redeems the approved intent for a one-time token
+   (POST /v1/confirm {"intent_id"}) and retries the op with it.
+
+Task 01 (RV-01/RV-07): approval is HOST-SIDE ONLY. The helper writes
+straight into the daemon's IntentStore (<state_dir>/confirm) under the
+store's cross-process flock. It makes NO network call, and the daemon
+refuses every HTTP approval with 403 approval_not_allowed. The state dir
+comes from `--state-dir`, or else `[server] state_dir` in `--config`, or else
+/var/lib/dockerctl. With a containerized daemon, run it via
+`docker exec <daemon> dockerctl-confirm ...`.
+
+Single-writer: approve/reject take a non-blocking helper flock
+(LOCK_EX|LOCK_NB). A concurrent invocation SKIPS with exit 3.
+Exit codes: 0 ok, 2 refused (unknown/expired/rejected/already decided),
+3 skipped (another helper holds the lock). Stdlib only.
 """
 
 import argparse
 import fcntl
-import http.client
 import json
 import os
-import ssl
 import sys
-import urllib.error
-import urllib.request
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dockerctl.gate import IntentStore  # noqa: E402
 
 DEFAULT_CONFIG = "/etc/dockerctl/dockerctl.ini"
-LOCK_PATH = "/var/lock/dockerctl-confirm.lock"
+DEFAULT_STATE_DIR = "/var/lib/dockerctl"
+EXIT_OK = 0
+EXIT_REFUSED = 2
 EXIT_APPROVE_SKIPPED = 3
 
 
 def _load_config(path):
-    """Minimal INI reader for [server]/[auth] (stdlib configparser)."""
     from configparser import ConfigParser
     parser = ConfigParser(interpolation=None)
     parser.read(path)
     return parser
 
 
-def _first_key(cfg):
-    """The first configured [auth] key (identity for host-side approve)."""
-    section = cfg["auth"] if cfg.has_section("auth") else {}
-    raw = str(section.get("keys", "") or "")
-    for line in raw.splitlines():
-        line = line.strip()
-        if line:
-            return line
-    keys_file = str(section.get("keys_file", "") or "").strip()
-    if keys_file:
-        try:
-            with open(keys_file, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if line:
-                        return line
-        except OSError:
-            pass
-    return None
-
-
-def _approve_url(cfg, intent_id):
-    port = int(cfg["server"].get("listen_port", "8443")) if cfg.has_section("server") else 8443
-    # host-local approval: the loopback listener is the default approve path
-    return ("https://127.0.0.1:%d/v1/confirm" % port, intent_id)
-
-
-def approve(intent_id, config_path=DEFAULT_CONFIG):
-    """POST the approval for one intent. Returns (ok, detail)."""
+def resolve_state_dir(config_path=DEFAULT_CONFIG, state_dir=None):
+    """--state-dir wins, then [server] state_dir from the config, then the default."""
+    if state_dir:
+        return str(state_dir)
     cfg = _load_config(config_path)
-    key = _first_key(cfg)
-    if key is None:
-        return (False, "no host-side [auth] key configured")
-    url, intent = _approve_url(cfg, intent_id)
-    ctx = ssl.create_default_context()  # system trust; host CA usually local
-    body = json.dumps({"approve": intent}).encode()
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Authorization", "Bearer " + key)
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
-            return (resp.status in (200, 202), "status=%d" % resp.status)
-    except urllib.error.HTTPError as exc:
-        return (False, "daemon refused: HTTP %d" % exc.code)
-    except OSError as exc:
-        return (False, "daemon unreachable: %r" % (exc,))
+    if cfg.has_section("server"):
+        value = str(cfg["server"].get("state_dir", "") or "").strip()
+        if value:
+            return value
+    return DEFAULT_STATE_DIR
 
 
-def try_lock(path=LOCK_PATH):
-    """SS8.7 single-writer: acquire-or-skip (LOCK_EX|LOCK_NB)."""
-    if not os.path.isdir(os.path.dirname(path)):
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-        except OSError:
-            return None
+def _store(config_path, state_dir):
+    return IntentStore(os.path.join(resolve_state_dir(config_path, state_dir), "confirm"))
+
+
+def approve(intent_id, config_path=DEFAULT_CONFIG, state_dir=None):
+    """Mark one pending intent approved in the IntentStore. Returns (ok, detail)."""
+    if _store(config_path, state_dir).approve(str(intent_id)):
+        return (True, "approved %s" % intent_id)
+    return (False, "refused: %s is unknown, expired, rejected or already decided" % intent_id)
+
+
+def reject(intent_id, config_path=DEFAULT_CONFIG, state_dir=None):
+    """Reject one undecided intent; it can never yield a token. Returns (ok, detail)."""
+    if _store(config_path, state_dir).reject(str(intent_id)):
+        return (True, "rejected %s" % intent_id)
+    return (False, "refused: %s is unknown, expired or already issued/rejected" % intent_id)
+
+
+def list_intents(config_path=DEFAULT_CONFIG, state_dir=None, show_all=False):
+    rows = _store(config_path, state_dir).list_intents()
+    if not show_all:
+        rows = [r for r in rows if r.get("status") in ("pending_approval", "approved")]
+    return rows
+
+
+def _fmt_ts(value):
     try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
+def try_lock(path):
+    """SS8.7 single-writer: acquire-or-skip (LOCK_EX|LOCK_NB); busy -> None."""
+    parent = os.path.dirname(path)
+    try:
+        os.makedirs(parent, exist_ok=True)
         fh = open(path, "a+")
     except OSError:
         return None
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        try:
-            fh.close()
-        except OSError:
-            pass
+        fh.close()
         return None
     return fh
 
@@ -111,25 +117,39 @@ def main(argv=None):
     parser.add_argument("action", choices=["approve", "reject", "list"])
     parser.add_argument("intent_id", nargs="?")
     parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--state-dir", default=None,
+                        help="daemon state dir (overrides [server] state_dir)")
+    parser.add_argument("--all", action="store_true",
+                        help="list: include expired/issued/rejected intents")
     args = parser.parse_args(argv)
-    if args.action == "approve":
-        if not args.intent_id:
-            parser.error("approve requires an intent_id")
-        lock = try_lock()
-        if lock is None:
-            # acquire-or-skip WITHOUT action: another approval is in flight
-            sys.stderr.write("another dockerctl-confirm holds the lock; skipping\\n")
-            return EXIT_APPROVE_SKIPPED
+
+    if args.action == "list":
+        for rec in list_intents(args.config, args.state_dir, show_all=args.all):
+            sys.stdout.write("%s  %-16s %-16s expires=%s owner=%s payload=%s\n" % (
+                rec.get("intent_id"), rec.get("status"), rec.get("op"),
+                _fmt_ts(rec.get("expires_at")), rec.get("owner"),
+                json.dumps(rec.get("payload"), sort_keys=True),
+            ))
+        return EXIT_OK
+
+    if not args.intent_id:
+        parser.error("%s requires an intent_id" % args.action)
+    lock_path = os.path.join(resolve_state_dir(args.config, args.state_dir),
+                             "confirm", ".helper.lock")
+    lock = try_lock(lock_path)
+    if lock is None:
+        sys.stderr.write("another dockerctl-confirm holds the lock; skipping\n")
+        return EXIT_APPROVE_SKIPPED
+    try:
+        action = approve if args.action == "approve" else reject
+        ok, detail = action(args.intent_id, config_path=args.config, state_dir=args.state_dir)
+        sys.stderr.write("%s\n" % detail)
+        return EXIT_OK if ok else EXIT_REFUSED
+    finally:
         try:
-            ok, detail = approve(args.intent_id, config_path=args.config)
-            sys.stderr.write("%s\\n" % detail)
-            return 0 if ok else 2
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         finally:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            finally:
-                lock.close()
-    parser.error("unsupported action %r" % args.action)
+            lock.close()
 
 
 if __name__ == "__main__":

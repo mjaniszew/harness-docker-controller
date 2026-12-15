@@ -6,6 +6,7 @@ and the watchdog (SS8.7). Stdlib only.
 """
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -32,7 +33,15 @@ def _payload_hash(op, payload):
 class IntentStore:
     """Pending-intent + one-time-token store backed by JSONL files in
     <dir>/ (intents.jsonl, tokens.jsonl). All decisions re-read disk, so
-    the state survives object disposal and process restarts."""
+    the state survives object disposal and process restarts.
+
+    Task 01 (RV-17): every read-check-append runs under a thread RLock AND
+    an exclusive fcntl.flock on <dir>/.store.lock, because the daemon and
+    the host-side dockerctl-confirm helper are separate processes sharing
+    these files. Times are WALL-CLOCK (time.time) so persisted expiries
+    survive a reboot; rows written by the old monotonic clock carry tiny
+    expires_at values and are therefore always expired.
+    """
 
     def __init__(self, directory, clock=None, ttl_s=TOKEN_TTL_S,
                  intent_ttl_s=INTENT_TTL_S):
@@ -41,19 +50,42 @@ class IntentStore:
             os.makedirs(self.dir, mode=_DIR_MODE, exist_ok=True)
         except OSError:
             pass
-        self._clock = clock if clock is not None else time.monotonic
+        self._clock = clock if clock is not None else time.time
         self._ttl_s = float(ttl_s)
         self._intent_ttl_s = float(intent_ttl_s)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    # ---- locking ----
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Thread + cross-process exclusive section (re-entrant per thread;
+        the flock is taken only at the outermost level)."""
+        with self._lock:
+            self._depth += 1
+            fh = None
+            try:
+                if self._depth == 1:
+                    fh = open(os.path.join(self.dir, ".store.lock"), "a+")
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                yield
+            finally:
+                self._depth -= 1
+                if fh is not None:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
 
     # ---- records ----
 
     def _append(self, name, obj):
-        with self._lock:
-            with open(os.path.join(self.dir, name), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(obj, separators=(",", ":"), default=str) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+        """Unlocked inner write: callers hold _locked()."""
+        with open(os.path.join(self.dir, name), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, separators=(",", ":"), default=str) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     def _read_all(self, name):
         path = os.path.join(self.dir, name)
@@ -82,119 +114,165 @@ class IntentStore:
                 best = rec
         return best
 
+    def _now(self, now):
+        return self._clock() if now is None else float(now)
+
     # ---- intent lifecycle ----
 
-    def create_intent(self, op, payload, now=None, intent_ttl_s=None):
-        """Step 1 (POST /v1/confirm): record the intent pending + expiry."""
-        now = self._clock() if now is None else float(now)
+    def create_intent(self, op, payload, now=None, intent_ttl_s=None, owner=None):
+        """Record the intent pending + expiry, bound to the creating
+        identity (owner) and carrying the payload for host-side review."""
+        now = self._now(now)
         ttl = float(intent_ttl_s) if intent_ttl_s is not None else self._intent_ttl_s
         rec = {
             "intent_id": "int-" + secrets.token_hex(12),
             "op": str(op),
+            "payload": payload,
             "payload_binding": _payload_hash(op, payload),
+            "owner": owner,
             "status": "pending_approval",
             "created_at": now,
             "expires_at": now + ttl,
             "approved": False,
         }
-        self._append("intents.jsonl", rec)
+        with self._locked():
+            self._append("intents.jsonl", rec)
         return dict(rec)
 
-    def get_intent(self, intent_id):
-        base = self._last(
-            "intents.jsonl", lambda r: r.get("intent_id") == str(intent_id)
-        )
-        return dict(base) if base else None
-
-    def approve(self, intent_id, now=None):
-        """Host-side approval (dockerctl-confirm approve <id>): marks the
-        intent approved; refuses missing/unknown/expired intents."""
-        now = self._clock() if now is None else float(now)
-        rec = self.get_intent(intent_id)
-        if rec is None:
-            return False
-        if now >= float(rec.get("expires_at", 0.0)):
-            return False
-        self._append(
-            "intents.jsonl",
-            {"intent_id": str(intent_id), "approved": True, "approved_at": now},
-        )
-        return True
-
-    def _intent_effective(self, intent_id, now):
-        """Fold the intent record + its approval patches; enforce expiry."""
-        updates = [
-            r for r in self._read_all("intents.jsonl")
-            if r.get("intent_id") == str(intent_id) and (
-                "approved" in r and "payload_binding" not in r
-                or "payload_binding" in r
-            )
-        ]
+    def _fold(self, rows, now):
+        """Fold one intent's base record + patches into its effective view."""
         base = None
-        approved_at = None
-        for rec in updates:
+        patch = {}
+        for rec in rows:
             if "payload_binding" in rec:
                 base = rec
             else:
-                approved_at = rec.get("approved_at")
+                for key in ("approved_at", "rejected_at", "issued_at"):
+                    if key in rec:
+                        patch[key] = rec[key]
         if base is None:
             return None
-        if float(base.get("expires_at", 0.0)) <= float(now):
-            merged = dict(base)
-            merged["status"] = "expired"
-            return merged
         merged = dict(base)
-        if approved_at is not None:
-            merged["approved"] = True
+        merged.update(patch)
+        merged["approved"] = "approved_at" in patch
+        merged["rejected"] = "rejected_at" in patch
+        merged["issued"] = "issued_at" in patch
+        if merged["rejected"]:
+            merged["status"] = "rejected"
+        elif float(base.get("expires_at", 0.0)) <= float(now):
+            merged["status"] = "expired"
+        elif merged["issued"]:
+            merged["status"] = "issued"
+        elif merged["approved"]:
             merged["status"] = "approved"
+        else:
+            merged["status"] = "pending_approval"
         return merged
+
+    def _intent_effective(self, intent_id, now):
+        rows = [r for r in self._read_all("intents.jsonl")
+                if r.get("intent_id") == str(intent_id)]
+        return self._fold(rows, now)
+
+    def get_intent(self, intent_id, now=None):
+        return self._intent_effective(intent_id, self._now(now))
+
+    def list_intents(self, now=None):
+        """Effective view of every intent (oldest first)."""
+        now = self._now(now)
+        grouped = {}
+        for rec in self._read_all("intents.jsonl"):
+            iid = rec.get("intent_id")
+            if iid:
+                grouped.setdefault(str(iid), []).append(rec)
+        out = [self._fold(rows, now) for rows in grouped.values()]
+        return [r for r in out if r is not None]
+
+    def approve(self, intent_id, now=None):
+        """Host-side approval (dockerctl-confirm approve <id>) ONLY: marks a
+        pending, unexpired intent approved; anything else -> False."""
+        now = self._now(now)
+        with self._locked():
+            eff = self._intent_effective(intent_id, now)
+            if eff is None or eff["status"] != "pending_approval":
+                return False
+            self._append("intents.jsonl",
+                         {"intent_id": str(intent_id), "approved_at": now})
+            return True
+
+    def reject(self, intent_id, now=None):
+        """Host-side rejection: a pending/approved (not yet issued, not
+        expired) intent can never yield a token afterwards."""
+        now = self._now(now)
+        with self._locked():
+            eff = self._intent_effective(intent_id, now)
+            if eff is None or eff["status"] not in ("pending_approval", "approved"):
+                return False
+            self._append("intents.jsonl",
+                         {"intent_id": str(intent_id), "rejected_at": now})
+            return True
 
     # ---- token lifecycle ----
 
-    def issue_token(self, intent_id, now=None, nonce=None, ttl_s=None):
-        """Step: ONLY an approved, unexpired intent yields a one-time
-        token bound to its op + payload hash; expiry -> None."""
-        now = self._clock() if now is None else float(now)
-        eff = self._intent_effective(intent_id, now)
-        if eff is None or eff.get("status") in ("expired",) or not eff.get("approved"):
-            return None
-        ttl = float(ttl_s) if ttl_s is not None else self._ttl_s
-        token = (nonce() if nonce is not None else secrets.token_urlsafe(32))
-        rec = {
-            "confirmation_token": _token_key(token),
-            "intent_id": str(intent_id),
-            "op": eff["op"],
-            "payload_binding": eff["payload_binding"],
-            "issued_at": now,
-            "expires_at": now + ttl,
-            "consumed": False,
-        }
-        self._append("tokens.jsonl", rec)
+    def issue_token(self, intent_id, now=None, nonce=None, ttl_s=None, identity=None):
+        """ONLY an approved, unexpired, never-issued intent yields a
+        one-time token bound to its op + payload hash (+ owner). When an
+        identity is given it must equal the intent owner."""
+        now = self._now(now)
+        with self._locked():
+            eff = self._intent_effective(intent_id, now)
+            if eff is None or eff["status"] != "approved":
+                return None
+            owner = eff.get("owner")
+            if identity is not None and owner is not None and owner != identity:
+                return None
+            ttl = float(ttl_s) if ttl_s is not None else self._ttl_s
+            token = (nonce() if nonce is not None else secrets.token_urlsafe(32))
+            self._append("intents.jsonl",
+                         {"intent_id": str(intent_id), "issued_at": now})
+            self._append("tokens.jsonl", {
+                "confirmation_token": _token_key(token),
+                "intent_id": str(intent_id),
+                "op": eff["op"],
+                "payload_binding": eff["payload_binding"],
+                "owner": owner,
+                "issued_at": now,
+                "expires_at": now + ttl,
+                "consumed": False,
+            })
         return {
             "confirmation_token": token,
             "expires_in_s": int(ttl),
             "intent_id": str(intent_id),
         }
 
-    def consume(self, token, op, payload, now=None):
-        """Execution-side check: one-time, expiry, op + payload binding.
-        Valid -> the bound intent record; anything else -> None
-        (mapped by the API to confirm_expired)."""
-        now = self._clock() if now is None else float(now)
+    def consume(self, token, op, payload, now=None, identity=None):
+        """Execution-side check: one-time (atomic), expiry, op + payload
+        binding, owner. Valid -> the bound token record; else None."""
+        now = self._now(now)
         key = _token_key(token)
-        rec = self._last(
-            "tokens.jsonl", lambda r: r.get("confirmation_token") == key
-        )
-        if rec is None:
-            return None
-        if rec.get("consumed"):
-            return None
-        if now >= float(rec.get("expires_at", 0.0)):
-            return None
-        if str(rec.get("op")) != str(op) or str(rec.get("payload_binding")) != _payload_hash(op, payload):
-            return None
-        self._append("tokens.jsonl", {"confirmation_token": key, "consumed": True})
-        merged = dict(rec)
+        with self._locked():
+            rows = [r for r in self._read_all("tokens.jsonl")
+                    if r.get("confirmation_token") == key]
+            base = None
+            consumed = False
+            for rec in rows:
+                if "op" in rec:
+                    base = rec
+                elif rec.get("consumed"):
+                    consumed = True
+            if base is None or consumed:
+                return None
+            if now >= float(base.get("expires_at", 0.0)):
+                return None
+            if str(base.get("op")) != str(op) or \
+                    str(base.get("payload_binding")) != _payload_hash(op, payload):
+                return None
+            owner = base.get("owner")
+            if identity is not None and owner is not None and owner != identity:
+                return None
+            self._append("tokens.jsonl", {"confirmation_token": key, "consumed": True})
+        merged = dict(base)
         merged["consumed"] = True
         return merged
 

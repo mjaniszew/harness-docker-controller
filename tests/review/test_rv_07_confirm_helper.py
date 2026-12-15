@@ -27,7 +27,6 @@ def setup(tmp_path, monkeypatch):
         raise OSError("network disabled in test")
 
     monkeypatch.setattr(urllib.request, "urlopen", _no_network)
-    monkeypatch.setattr(confirm_helper.urllib.request, "urlopen", _no_network)
     store = IntentStore(str(state / "confirm"))
     intent = store.create_intent("compose.down", {"action": "down"})
     return confirm_helper, store, intent["intent_id"], str(ini), calls
@@ -92,3 +91,10 @@ def test_state_dir_flag_overrides_config(tmp_path, monkeypatch):
 def test_unknown_intent_approve_exits_2(setup):
     helper, _store, _intent_id, ini, _calls = setup
     assert helper.main(["approve", "int-nope", "--config", ini]) == 2
+
+
+def test_helper_has_no_network_code():
+    import pathlib as _p
+    src = (_p.Path(__file__).resolve().parents[2] / "confirm_helper.py").read_text()
+    for banned in ("urllib", "http.client", "ssl", "socket"):
+        assert "import %s" % banned not in src, banned

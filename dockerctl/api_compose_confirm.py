@@ -10,7 +10,6 @@ shape. The compose EXECUTION funnels through the single Executor seam
 import json
 import math
 import os
-import time
 import uuid
 
 from .audit import utc_ts
@@ -60,24 +59,22 @@ class ApiComposeConfirm:
         body = self._body(ctx)
         intent_id = body.get("intent_id")
         store = self._gate_store()
-        now = time.monotonic()
-        # P3-fix blocker 2: the host-side approve step-3 body the SHIPPED
-        # helper posts ({"approve": <intent_id>}) marks the intent
-        # approved; unknown/expired intents mirror the store's own accept
-        # rule as 403 confirm_expired.
-        approve_id = body.get("approve")
-        if approve_id is not None and intent_id is None:
-            if not store.approve(str(approve_id), now=now):
-                raise ApiError(403, "confirm_expired", "unknown or expired intent")
-            record["outcome"] = "ok"
-            return Response(200, {"intent_id": str(approve_id), "status": "approved"})
+        # Task 01 (RV-01): approval is HOST-SIDE ONLY. No request arriving on
+        # a gateway listener may approve an intent - the operator runs
+        # `dockerctl-confirm approve <id>`, which writes the IntentStore
+        # directly. The intent is left untouched (stays pending).
+        if body.get("approve") is not None:
+            raise ApiError(
+                403, "approval_not_allowed",
+                "approval is host-side only: dockerctl-confirm approve <intent_id>",
+            )
         if intent_id is None:
-            # step 1: NEW intent (op + payload)
+            # step 1: NEW intent (op + payload), owned by the caller
             op = body.get("op")
             payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
             if not isinstance(op, str) or not op.strip():
                 raise ApiError(400, "invalid_argument", "op must be a non-empty string")
-            rec = store.create_intent(op, payload, now=now)
+            rec = store.create_intent(op, payload, owner=identity)
             record["outcome"] = "ok"
             return Response(202, {
                 "intent_id": rec["intent_id"],
@@ -85,12 +82,11 @@ class ApiComposeConfirm:
                 "expires_at": rec["expires_at"],
             })
         # step 2: an intent_id present -> issue the one-time token IF the
-        # intent is approved and unexpired (the dockerctl-confirm approve
-        # wrote the approval into the same store)
-        eff = store.get_intent(intent_id)
-        if eff is None:
+        # intent was approved host-side, is unexpired, never issued, and is
+        # redeemed by the identity that created it
+        if store.get_intent(intent_id) is None:
             raise ApiError(403, "confirm_expired", "unknown intent")
-        rec = store.issue_token(intent_id, now=now)
+        rec = store.issue_token(intent_id, identity=identity)
         if rec is None:
             raise ApiError(
                 403, "confirm_expired",
@@ -105,11 +101,11 @@ class ApiComposeConfirm:
 
     # ---- POST /v1/compose ----
 
-    def _consume_token(self, record, token, op, payload):
-        """One-time token validation bound to op + payload; None -> 403."""
+    def _consume_token(self, record, token, op, payload, identity=None):
+        """One-time token validation bound to op + payload + owner; None -> 403."""
         if not isinstance(token, str) or not token:
             raise ApiError(403, "confirm_expired", "missing confirmation token")
-        bound = self._gate_store().consume(token, op, payload, now=time.monotonic())
+        bound = self._gate_store().consume(token, op, payload, identity=identity)
         if bound is None:
             raise ApiError(403, "confirm_expired", "token expired, unknown, or already used")
         record["confirm_intent_id"] = bound.get("intent_id")
@@ -152,14 +148,14 @@ class ApiComposeConfirm:
             token = body.get("confirmation_token")
             if token is None:
                 intent = self._gate_store().create_intent(
-                    "compose.%s" % action, payload, now=time.monotonic()
+                    "compose.%s" % action, payload, owner=identity,
                 )
                 raise ApiError(
                     403, "confirm_required",
                     "dangerous compose op requires host-side approval",
                     fields={"intent_id": intent["intent_id"]},
                 )
-            self._consume_token(record, token, "compose.%s" % action, payload)
+            self._consume_token(record, token, "compose.%s" % action, payload, identity=identity)
 
         # 5. compose network validation BEFORE the executor (row 28): parse
         #    the pinned project's compose file; networks + network_mode must

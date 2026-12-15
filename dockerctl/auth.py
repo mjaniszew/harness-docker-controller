@@ -7,13 +7,14 @@ import os
 
 log = logging.getLogger("dockerctl")
 
-# token dir file name -> identity source prefix (checked in precedence order)
-_TOKEN_FILE_SOURCES = (
-    ("token", "dir:token"),
-    ("token.grace", "dir:token.grace"),
-)
+# token dir file names (checked in precedence order). Task 01 (RV-24): both
+# files belong to ONE rotating agent credential, so every key found there
+# maps to the single stable identity DIR_IDENTITY - rotating token ->
+# token.grace + new token keeps job ownership and confirm intents intact.
+_TOKEN_FILE_NAMES = ("token", "token.grace")
+DIR_IDENTITY = "dir:tokens"
 
-_IDENTITY_SOURCES = ("config", "file", "dir:token", "dir:token.grace")
+_IDENTITY_SOURCES = ("config", "file", "dir")
 
 
 class CredentialError(Exception):
@@ -35,7 +36,8 @@ def identity_source(identity):
 
 
 class CredentialStore:
-    """Union map of credentials; identity = '<source>:<sha256hex>' per key."""
+    """Union map of credentials. identity = '<source>:<sha256hex>' per
+    config/keys_file key; every token-dir key maps to DIR_IDENTITY."""
 
     def __init__(self, config_keys, keys_file, token_dir, boot_fail_closed=True):
         self._config_keys = list(config_keys or [])
@@ -56,13 +58,13 @@ class CredentialStore:
         """Rebuild the union map; erroring sources contribute nothing."""
         idents = {}
 
-        def add(source, raw):
+        def add(source, raw, identity=None):
             key = raw.strip()
             if not key:
                 return
             digest = _digest(key)
             if digest not in idents:  # first source wins = highest precedence
-                idents[digest] = source + ":" + digest
+                idents[digest] = identity or (source + ":" + digest)
 
         for key in self._config_keys:
             add("config", key)
@@ -81,14 +83,14 @@ class CredentialStore:
             except OSError as exc:
                 log.warning("token_dir unreadable; source contributes nothing: %s", exc)
                 present = set()
-            for name, source in _TOKEN_FILE_SOURCES:
+            for name in _TOKEN_FILE_NAMES:
                 if name not in present:
                     continue
                 path = os.path.join(self._token_dir, name)
                 try:
                     with open(path, "r", encoding="utf-8") as fh:
                         for line in fh:
-                            add(source, line)
+                            add("dir", line, identity=DIR_IDENTITY)
                 except OSError as exc:
                     log.warning("token file %s unreadable; contributes nothing: %s", name, exc)
 
