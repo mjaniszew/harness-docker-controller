@@ -1,6 +1,7 @@
 """Single Executor seam: every docker invocation starts here (stdlib only)."""
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -112,6 +113,28 @@ class DockerExecutor:
     @property
     def argv_allowlist(self):
         return sorted(self._allow)
+
+    COMPOSE_CONFIG_TIMEOUT_S = 30.0
+
+    def compose_config(self, pinned_dir, compose_files):
+        """Task 07: the RESOLVED compose model (include/extends/interpolation
+        applied) via `docker compose config --format json`. Any failure is
+        an ExecutorError whose message never carries compose stderr (it may
+        quote host file content)."""
+        argv = ["compose", "--project-directory", str(pinned_dir)]
+        for name in compose_files:
+            argv += ["-f", os.path.join(str(pinned_dir), str(name))]
+        argv += ["config", "--format", "json"]
+        rc, stdout, _stderr = self._run(argv, timeout_s=self.COMPOSE_CONFIG_TIMEOUT_S)
+        if rc != 0:
+            raise ExecutorError("docker compose config failed (rc=%s)" % rc)
+        try:
+            model = json.loads(stdout)
+        except (TypeError, ValueError):
+            raise ExecutorError("docker compose config returned no JSON model")
+        if not isinstance(model, dict):
+            raise ExecutorError("docker compose config returned a non-object model")
+        return model
 
     def record_job(self, argv):
         """Record a long-running job argv (compose) through the seam and

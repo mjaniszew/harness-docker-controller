@@ -140,7 +140,7 @@ def test_daemon_busy_admission_and_release():
         limiter=None,
         executor=None,
         contract=True,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
     body = {"container": "c", "argv": ["true"], "timeout_s": 5}
 
@@ -183,7 +183,7 @@ def test_spawn_failure_never_increments_bytes_held():
         limiter=None,
         executor=None,
         contract=True,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
     body = {"container": "c", "argv": ["true"], "timeout_s": 5}
     resp = api.serve(_ctx("/v1/exec", body=body), {}, IDENT)
@@ -214,7 +214,7 @@ def test_run_cancel_removes_container():
         limiter=None,
         executor=executor,
         contract=False,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
     # Model the WP2-registered run row: kind run + run-recorded container_id.
     api.registry.register(
@@ -267,7 +267,7 @@ def test_run_slot_counts_against_cap():
         limiter=limiter,
         executor=executor,
         contract=False,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
     body = {"image": IMG, "argv": ["true"]}
 

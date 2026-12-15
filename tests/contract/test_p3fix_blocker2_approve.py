@@ -88,15 +88,12 @@ def test_http_approve_unknown_intent_refused(cdc):
 def test_full_gate_with_host_side_store_approval(cdc):
     """intent -> host-side store approval -> token -> execute -> single
     use, with approval ONLY through the host-side store path."""
-    status, body = _post_confirm(
-        cdc, {"op": "compose.down", "payload": {"action": "down"}}
-    )
-    intent_id = body["intent_id"]
     status, body = cdc.client.request(
         "POST", "/v1/compose", token=cdc.token,
         body=json.dumps({"action": "down"}),
     )
     assert status == 403 and body["error"]["code"] == "confirm_required"
+    intent_id = body["error"]["fields"]["intent_id"]  # task 07: digest-bound intent
     assert cdc.approve_intent(intent_id) == 200
     status, body = _post_confirm(cdc, {"intent_id": intent_id})
     assert status == 201, body

@@ -1,6 +1,7 @@
 """Strict INI config loader for dockerctl (Python stdlib only)."""
 
 import logging
+import os
 import re
 from configparser import ConfigParser, Error as ConfigParseError
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ SECTIONS = {
         "watch_interval_s",
     },
     "containers": None,  # free-form: name -> anchored regex
-    "compose": {"pinned_project_dir", "compose_files"},
+    "compose": {"pinned_project_dir", "compose_files", "bind_allow"},
     "images": {"allow"},
     "argv_rules": {"exact", "prefix"},
     # task 02: optional limits for dockerctl-created (/v1/run) containers;
@@ -85,8 +86,15 @@ class ConfigError(Exception):
 ARGV_METACHARS = (";", "&", "|", "`", "$", "(", ")", "<", ">", "\n")
 
 # Built-in default-exec deny set; ALWAYS enforced over any configured rule.
+# Task 07 (RV-21): compared on the BASENAME of argv[0] (/bin/sh == sh), and
+# extended with the wrappers that would launch any of them (env sh,
+# busybox sh, nice bash, timeout 5 sh, xargs ..., nsenter ...).
 ARGV_DENY_BINARIES = frozenset(
-    {"sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "su", "sudo"}
+    {"sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "su", "sudo", "doas"}
+)
+ARGV_DENY_WRAPPERS = frozenset(
+    {"env", "busybox", "nice", "nohup", "timeout", "xargs", "stdbuf", "setsid",
+     "chroot", "unshare", "nsenter", "ionice", "taskset", "script", "watch"}
 )
 
 
@@ -118,13 +126,16 @@ def build_argv_rules(parser_section_dict):
 def validate_argv(argv, rules, *, endpoint=None):
     """None on OK; raises ArgvRuleError on any violation.
 
-    Order pinned by tests/unit/test_argv_rules.py:
+    Policy (task 07, RV-21):
       1. argv must be a non-empty JSON-array-like of str elements
-      2. metacharacters ;&|`$()<><newline> are rejected in ANY element
-      3. argv[0] in the built-in shell/su deny set ALWAYS wins over rules
-      4. rules, when configured, must match: exact whole-argv equality or
-         full-token argv[0] prefix equality (no substring/prefix collision)
-      5. no rules configured -> the argv is accepted
+      2. metacharacters ;&|`$()<><newline> are rejected in argv[0] only -
+         docker exec never runs a shell, so later tokens are inert data
+         (grep 'a|b', python -c 'x; y' are legitimate)
+      3. basename(argv[0]) in the built-in shell/su deny set or the
+         wrapper deny set ALWAYS wins over rules
+      4. rules must match: exact whole-argv equality or full-token argv[0]
+         prefix equality (no substring/prefix collision)
+      5. no rules configured -> DENIED (default deny)
     """
     del endpoint  # reserved for per-endpoint rule sets
     if not isinstance(argv, (list, tuple)):
@@ -136,20 +147,24 @@ def validate_argv(argv, rules, *, endpoint=None):
             raise ArgvRuleError(
                 "argv elements must be strings (bad element %r)" % (element,)
             )
-        for char in ARGV_METACHARS:
-            if char in element:
-                raise ArgvRuleError(
-                    "argv element %r contains forbidden metacharacter %r"
-                    % (element, char)
-                )
-    if argv[0] in ARGV_DENY_BINARIES:
+    for char in ARGV_METACHARS:
+        if char in argv[0]:
+            raise ArgvRuleError(
+                "argv[0] %r contains forbidden metacharacter %r" % (argv[0], char)
+            )
+    base = os.path.basename(argv[0])
+    if base in ARGV_DENY_BINARIES or argv[0] in ARGV_DENY_BINARIES:
         raise ArgvRuleError(
             "argv[0] %r is in the built-in deny set (shell/su binaries)" % (argv[0],)
+        )
+    if base in ARGV_DENY_WRAPPERS:
+        raise ArgvRuleError(
+            "argv[0] %r is a command wrapper (built-in deny set)" % (argv[0],)
         )
     exact = list(getattr(rules, "exact", None) or []) if rules is not None else []
     prefix = list(getattr(rules, "prefix", None) or []) if rules is not None else []
     if not exact and not prefix:
-        return None
+        raise ArgvRuleError("no [argv_rules] configured (default deny)")
     for rule in exact:
         if list(argv) == list(rule):
             return None
@@ -343,12 +358,23 @@ def _build_containers(parser):
 
 def _build_compose(parser):
     if not parser.has_section("compose"):
-        return SimpleNamespace(pinned_project_dir="", compose_files=[])
+        return SimpleNamespace(pinned_project_dir="", compose_files=[], bind_allow=[])
     raw = dict(parser["compose"])
     _check_keys("compose", parser)
+    pinned = str(raw.get("pinned_project_dir", "")).strip()
+    bind_allow = _split_multi(raw.get("bind_allow", ""))
+    from .compose_scope import path_is_forbidden, resolve_bind_entry
+    for entry in bind_allow:
+        if path_is_forbidden(resolve_bind_entry(entry, pinned)):
+            raise ConfigError(
+                "[compose] bind_allow entry %r resolves to a forbidden host path "
+                "(/, /etc, /proc, /sys, /dev, /run, /var/run, /var/lib/docker, docker.sock ...)"
+                % entry
+            )
     return SimpleNamespace(
-        pinned_project_dir=str(raw.get("pinned_project_dir", "")).strip(),
+        pinned_project_dir=pinned,
         compose_files=_split_multi(raw.get("compose_files", "")),
+        bind_allow=bind_allow,
     )
 
 

@@ -64,7 +64,7 @@ def _make_api(tmp, executor=None, contract=False, image_allow=("bob-the-agent",)
         limiter=None,
         executor=executor,
         contract=contract,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
 
 
@@ -76,14 +76,13 @@ def _ctx(body, path="/v1/compose"):
 
 
 def _gate_token(api, image):
-    r1 = api.serve(
-        _ctx({"op": "compose.up", "payload": {"action": "up", "image": image}},
-             path="/v1/confirm"),
-        {}, "ident:m10",
-    )
-    intent_id = r1.json["intent_id"]
-    store = api._gate_store()
-    store.approve(intent_id)
+    """Task 07: the intent comes from the gated compose call itself (its
+    payload binds the model digest); None when validation refuses first."""
+    r0 = api.serve(_ctx({"action": "up", "image": image}), {}, "ident:m10")
+    if r0.status != 403 or r0.json["error"]["code"] != "confirm_required":
+        return None
+    intent_id = r0.json["error"]["fields"]["intent_id"]
+    api._gate_store().approve(intent_id)
     r2 = api.serve(_ctx({"intent_id": intent_id}, path="/v1/confirm"), {}, "ident:m10")
     return r2.json["confirmation_token"]
 

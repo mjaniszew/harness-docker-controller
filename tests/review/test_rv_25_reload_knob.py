@@ -71,6 +71,10 @@ def _labelled_executor():
             return (0, json.dumps([{"Config": {"Labels": {"dockerctl.owner": "dockerctl"}}}]), "")
         if argv[0] == "logs":
             return (0, "l1\n", "")
+        if argv[0] == "compose" and "config" in argv:  # task 07: resolved model
+            return (0, json.dumps({"services": {"bob-the-agent": {
+                "image": "bob-the-agent:1.0.3", "networks": {"testnet": None}}},
+                "networks": {"testnet": {"name": "testnet", "external": True}}}), "")
         return (0, "", "")
 
     return DockerExecutor(runner=runner, argv_allowlist=["bob-the-agent"])
@@ -97,7 +101,7 @@ def test_compose_argv_recorded_through_executor_seam(tmp_path):
     api = make_api(tmp_path, executor=ex)
     status, body, _ = call(api, ctx("/v1/compose", body={"action": "restart"}))
     assert status == 202, body
-    compose = [c for c in ex.calls if c[:1] == ["compose"]]
+    compose = [c for c in ex.calls if c[:1] == ["compose"] and "config" not in c]
     assert compose and compose[0][-1] == "restart", ex.calls
     assert api._rv_sup.calls[0]["argv"] == ["docker"] + compose[0]
 

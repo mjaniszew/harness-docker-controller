@@ -108,7 +108,7 @@ def _make_api(executor):
         limiter=None,
         executor=executor,
         contract=False,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat", "x"])  # task 07: default-deny,
     )
 
 

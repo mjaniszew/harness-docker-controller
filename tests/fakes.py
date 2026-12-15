@@ -78,6 +78,22 @@ class RecordingSupervisorFactory:
         return sup
 
 
+def _fake_compose_config(argv):
+    from dockerctl import miniyaml
+    from dockerctl.compose_scope import normalize_local_model
+
+    pinned = argv[argv.index("--project-directory") + 1]
+    files = [argv[i + 1] for i, tok in enumerate(argv[:-1]) if tok == "-f"]
+    try:
+        with open(files[0], "r", encoding="utf-8") as fh:
+            doc = miniyaml.parse(fh.read())
+    except (OSError, IndexError, miniyaml.MiniYamlError) as exc:
+        return (1, "", "fake compose config: %s" % exc)
+    if not isinstance(doc, dict):
+        return (1, "", "fake compose config: not a mapping")
+    return (0, json.dumps(normalize_local_model(doc, pinned)), "")
+
+
 class FakeNetRunner:
     """Contract-mode runner: serves docker-like inspect payloads from a state file.
 
@@ -138,6 +154,10 @@ class FakeNetRunner:
                 "Containers": containers,
             }
             return (0, json.dumps([payload]), "")
+        if argv[:1] == ["compose"] and "config" in argv:
+            # task 07: emulate `docker compose config --format json` with the
+            # local parser normalized to the resolved-model shape
+            return _fake_compose_config(argv)
         if argv[:1] == ["inspect"] and "-f" in argv:
             # task 02: State.StartedAt probe after wait (contract: started)
             return (0, "2026-01-01T00:00:00Z\n", "")

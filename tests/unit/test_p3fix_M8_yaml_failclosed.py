@@ -49,6 +49,10 @@ CLEAN_COMPOSE = (
     "  agent:\n"
     "    image: bob-the-agent:1.0.3\n"
     "    networks: [testnet]\n"
+    # task 07: networks must be declared external + operable
+    "networks:\n"
+    "  testnet:\n"
+    "    external: true\n"
 )
 ANCHOR_MERGE = (
     "x-defaults: &defaults\n"
@@ -91,6 +95,7 @@ def _make_api(tmp):
         compose=SimpleNamespace(
             pinned_project_dir=str(tmp), compose_files=["compose.yaml"],
         ),
+        images=SimpleNamespace(allow=["bob-the-agent"]),  # task 07: service images checked
     )
     return Api(
         cfg,
@@ -101,7 +106,7 @@ def _make_api(tmp):
         limiter=None,
         executor=None,
         contract=False,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
 
 
@@ -173,7 +178,7 @@ def test_M8_api_clean_file_still_202(tmp_path):
     """CONTROL (f): the clean file flows through to the job pipeline (202)."""
     _cfile(tmp_path, CLEAN_COMPOSE)
     api = _make_api(tmp_path)
-    resp = api.serve(_ctx({"action": "up"}), {}, "ident:m8")
+    resp = api.serve(_ctx({"action": "restart"}), {}, "ident:m8")  # task 07: up is digest-gated
     assert resp.status == 202, (resp.status, getattr(resp, "json", None))
 
 
@@ -181,7 +186,7 @@ def test_M8_api_absent_file_still_202(tmp_path):
     """CONTROL (g): NO compose.yaml on disk keeps the absent-file behavior
     (empty doc -> accepted 202)."""
     api = _make_api(tmp_path)
-    resp = api.serve(_ctx({"action": "up"}), {}, "ident:m8")
+    resp = api.serve(_ctx({"action": "restart"}), {}, "ident:m8")  # task 07: up is digest-gated
     assert resp.status == 202, (resp.status, getattr(resp, "json", None))
 
 
@@ -247,5 +252,5 @@ def test_M8_miniparser_parity_api_controls_202(tmp_path, monkeypatch, target):
     if target == "clean":
         _cfile(tmp_path, CLEAN_COMPOSE)
     api = _make_api(tmp_path)
-    resp = api.serve(_ctx({"action": "up"}), {}, "ident:m8")
+    resp = api.serve(_ctx({"action": "restart"}), {}, "ident:m8")  # task 07: up is digest-gated
     assert resp.status == 202, (target, resp.status, getattr(resp, "json", None))

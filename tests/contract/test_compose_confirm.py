@@ -76,12 +76,23 @@ def test_compose_networks_within_operable_api(cdc):
 
 
 def test_compose_build_streams_events(cdc):
-    """Row 12: build streams the same chunk/terminal event shape as exec."""
+    """Row 12: build streams the same chunk/terminal event shape as exec.
+    Task 07: build of a not-yet-approved model is gated first."""
     status, body = cdc.client.request(
         "POST", "/v1/compose", token=cdc.token,
         body=json.dumps({"action": "build"}),
     )
-    assert status == 202
+    if status == 403 and body["error"]["code"] == "confirm_required":
+        intent_id = body["error"]["fields"]["intent_id"]
+        assert cdc.approve_intent(intent_id) == 200
+        status, body = cdc.client.request(
+            "POST", "/v1/confirm", token=cdc.token, body=json.dumps({"intent_id": intent_id}))
+        assert status == 201, body
+        status, body = cdc.client.request(
+            "POST", "/v1/compose", token=cdc.token,
+            body=json.dumps({"action": "build", "confirmation_token": body["confirmation_token"]}),
+        )
+    assert status == 202, body
     job_id = body["job_id"]
     status, raw = cdc.client.request(
         "GET", "/v1/exec/%s/stream" % job_id, token=cdc.token,
@@ -123,14 +134,14 @@ def test_confirm_flow_end_to_end(cdc):
     """Rows 14-15: intent -> approve (helper channel) -> token -> execute
     with token -> consumed: second use -> confirm_expired; the down job
     then streams and terminates."""
-    # 1. intent
+    # 1. intent (task 07: issued by the gated compose call itself, so the
+    #    payload binds the resolved model digest)
     status, body = cdc.client.request(
-        "POST", "/v1/confirm", token=cdc.token,
-        body=json.dumps({"op": "compose.down", "payload": {"action": "down"}}),
+        "POST", "/v1/compose", token=cdc.token,
+        body=json.dumps({"action": "down"}),
     )
-    assert status == 202
-    intent_id = body["intent_id"]
-    assert body["status"] == "pending_approval"
+    assert status == 403 and body["error"]["code"] == "confirm_required"
+    intent_id = body["error"]["fields"]["intent_id"]
     # 2. repeat WITHOUT approval: no token yet (confirm_expired)
     status, body = cdc.client.request(
         "POST", "/v1/confirm", token=cdc.token,

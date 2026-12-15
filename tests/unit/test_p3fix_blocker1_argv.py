@@ -88,6 +88,7 @@ def _make_api(tmp, executor=None, contract=False, sup=None):
         compose=SimpleNamespace(
             pinned_project_dir=str(tmp), compose_files=["compose.yaml"],
         ),
+        images=SimpleNamespace(allow=["bob-the-agent"]),  # task 07: service images checked
     )
     return Api(
         cfg,
@@ -98,7 +99,7 @@ def _make_api(tmp, executor=None, contract=False, sup=None):
         limiter=None,
         executor=executor,
         contract=contract,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat"])  # task 07: default-deny,
     )
 
 
@@ -117,10 +118,13 @@ def test_blocker1_real_mode_recorded_argv_full_shape():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dctl-fix-b1-"))
     (tmp / "compose.yaml").write_text(
         "services:\n  agent:\n    image: bob-the-agent:1.0.3\n"
-        "    networks: [testnet]\nnetworks:\n  testnet: {}\n"
+        "    networks: [testnet]\nnetworks:\n  testnet: {external: true}\n"
     )
     sup = _RecordingSup()
     api = _make_api(tmp, executor=None, contract=False, sup=sup)
+    # task 07: up is digest-gated; pre-approve the current model (host side)
+    from dockerctl.compose_scope import model_digest
+    api._store_approved_digest(model_digest(api._compose_model(str(tmp), "compose.yaml")))
     resp = api.serve(_ctx({"action": "up"}), {}, "ident:b1")
     assert resp.status == 202, (resp.status, resp.json)
     assert sup.calls, "no compose argv recorded"

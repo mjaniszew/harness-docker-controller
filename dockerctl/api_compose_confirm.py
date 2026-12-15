@@ -8,23 +8,27 @@ shape. The compose job argv is recorded through the single Executor seam
 (argv lists; zero agent-supplied paths; no env-var overrides).
 """
 
+import json
 import math
 import os
 import uuid
 
+from . import miniyaml
 from .audit import utc_ts
 from .compose_scope import (
-    ACTION_ENUM,
+    COMPOSE_FILE_UNREADABLE,
     PROJECT_PIN,
     ComposeScopeError,
     classify_action,
     compose_cli_argv,
     compose_doc_readability,
     enforce_project_pin,
-    networks_within_operable,
-    parse_compose_networks,
-    validate_compose_file,
+    model_digest,
+    model_summary,
+    normalize_local_model,
     validate_action,
+    validate_compose_file,
+    validate_compose_model,
     validate_image_ref,
 )
 from .gate import TOKEN_TTL_S, IntentStore
@@ -132,12 +136,50 @@ class ApiComposeConfirm:
             raise ApiError(status, exc.code, str(exc))
 
         has_image = body.get("image") is not None
-        kind = classify_action(action, has_image=has_image)
-        payload = {k: body.get(k) for k in ("action", "project", "compose_file", "image", "pull") if k in body}
 
-        # 4. dangerous gate BEFORE anything executes (rows 13/14/8):
-        #    down; any up carrying an image (deploy/self-update)
-        if kind == "dangerous":
+        # 4. deploy image ref (bare :latest ban, SS8.6 (a)). MAJOR 10: the
+        #    compose-layer ref validation runs UNCONDITIONALLY (executor-None
+        #    included) BEFORE any other use of the raw string.
+        if has_image:
+            image = str(body.get("image") or "").strip()
+            try:
+                validate_image_ref(image, self._allowed_image_repos())
+            except ComposeScopeError as exc:
+                raise ApiError(400, exc.code, str(exc))
+            if self._executor is not None:
+                try:
+                    self._executor.validate_image(image)
+                except Exception as exc:
+                    raise ApiError(400, "image_not_allowed", str(exc))
+
+        # 5. task 07 (RV-03): resolve + validate the WHOLE compose model
+        #    BEFORE the gate and the executor, for every action. A refused
+        #    model never creates an approval intent.
+        model = self._compose_model(pinned_dir, validated_file)
+        try:
+            validate_compose_model(
+                model,
+                operable=[str(n) for n in (self._cfg.networks.operable or [])],
+                image_check=self._compose_image_check,
+                bind_allow=list(getattr(self._cfg.compose, "bind_allow", []) or []),
+                pinned_dir=pinned_dir,
+            )
+        except ComposeScopeError as exc:
+            status = 403 if exc.code == "scope_denied" else 400
+            raise ApiError(status, exc.code, str(exc), fields=exc.fields)
+        digest = model_digest(model)
+        record["model_digest"] = digest
+
+        # 6. gate (rows 13/14/8 + task 07): down; up with an image; up/build
+        #    whenever the model digest differs from the last approved one.
+        #    The intent/token payload binds the digest + a service summary.
+        kind = classify_action(action, has_image=has_image,
+                               digest_approved=(digest == self._approved_digest()))
+        payload = {k: body.get(k) for k in ("action", "project", "compose_file", "image", "pull") if k in body}
+        payload["model_digest"] = digest
+        payload["services"] = model_summary(model)
+        gated = kind == "dangerous"
+        if gated:
             token = body.get("confirmation_token")
             if token is None:
                 intent = self._gate_store().create_intent(
@@ -145,60 +187,75 @@ class ApiComposeConfirm:
                 )
                 raise ApiError(
                     403, "confirm_required",
-                    "dangerous compose op requires host-side approval",
+                    "compose %s requires host-side approval" % action,
                     fields={"intent_id": intent["intent_id"]},
                 )
             self._consume_token(record, token, "compose.%s" % action, payload, identity=identity)
 
-        # 5. compose network validation BEFORE the executor (row 28): parse
-        #    the pinned project's compose file; networks + network_mode must
-        #    resolve within operable (up/deploy included)
-        #    P3fix major 8: a PRESENT-but-unreadable compose file fails
-        #    CLOSED — _read_compose_doc raises ComposeScopeError
-        #    (code compose_file_unreadable) and maps to 400; only the
-        #    ABSENT-file OSError path keeps the empty-doc acceptance.
-        operable = [str(n) for n in (self._cfg.networks.operable or [])]
-        try:
-            doc = self._read_compose_doc(pinned_dir, validated_file)
-        except ComposeScopeError as exc:
-            raise ApiError(400, exc.code, str(exc))
-        parsed = parse_compose_networks(doc)
-        try:
-            networks_within_operable(parsed, operable, action=action)
-        except ComposeScopeError as exc:
-            raise ApiError(403, exc.code, str(exc))
-
-        # 6. image allowlist on deploy (bare :latest ban, SS8.6 (a)).
-        #    MAJOR 10 fix: the compose-layer ref validation runs
-        #    UNCONDITIONALLY (executor-None included) BEFORE any other use
-        #    of the raw string — _compose_execute builds the override
-        #    filename from the body image, so a path-controlled write
-        #    primitive must not survive an executor=None config.
-        if has_image:
-            image = str(body.get("image") or "").strip()
-            allowed_repos = set(
-                str(r) for r in
-                list(getattr(getattr(self._cfg, "images", None), "allow", []) or [])
-            )
-            try:
-                validate_image_ref(image, allowed_repos)
-            except ComposeScopeError as exc:
-                raise ApiError(400, exc.code, str(exc))
-            if self._executor is not None:
-                try:
-                    self._executor.validate_image(image)
-                except Exception as exc:
-                    code = str(getattr(exc, "code", "image_not_allowed"))
-                    raise ApiError(400, "image_not_allowed", str(exc))
-
         # 7. execute through the single Executor seam (recorded argv)
-        return self._compose_execute(
+        resp = self._compose_execute(
             record, identity, action, validated_file, pinned_dir, body, has_image,
         )
+        if gated and action in ("up", "build") and resp.status == 202:
+            self._store_approved_digest(digest)
+        return resp
+
+    # ---- task 07 helpers ----
+
+    def _allowed_image_repos(self):
+        return set(
+            str(r) for r in
+            list(getattr(getattr(self._cfg, "images", None), "allow", []) or [])
+        )
+
+    def _compose_image_check(self, image):
+        validate_image_ref(image, self._allowed_image_repos())
+        if self._executor is not None:
+            self._executor.validate_image(image)
+
+    def _compose_model(self, pinned_dir, compose_file):
+        """Production: the model resolved by `docker compose config` through
+        the executor seam. Without an executor (tests): the local parse,
+        normalized to the same shape. Errors never echo compose stderr."""
+        if self._executor is not None:
+            try:
+                return self._executor.compose_config(pinned_dir, [compose_file])
+            except Exception:
+                raise ApiError(
+                    400, COMPOSE_FILE_UNREADABLE,
+                    "compose file could not be resolved by docker compose config "
+                    "(details withheld; check it on the host)",
+                )
+        try:
+            doc = self._read_compose_doc(pinned_dir, compose_file)
+        except ComposeScopeError as exc:
+            raise ApiError(400, exc.code, str(exc))
+        return normalize_local_model(doc, pinned_dir)
+
+    def _approved_digest_path(self):
+        state_dir = str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl"))
+        return os.path.join(state_dir, "compose", "approved.json")
+
+    def _approved_digest(self):
+        try:
+            with open(self._approved_digest_path(), "r", encoding="utf-8") as fh:
+                return str(json.load(fh).get("digest") or "")
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def _store_approved_digest(self, digest):
+        path = self._approved_digest_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"digest": digest, "approved_at": utc_ts()}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
 
     def _read_compose_doc(self, pinned_dir, compose_file):
-        """Minimal stdlib compose parse: try PyYAML (absent in prod) then a
-        tiny indentation-based parser for the service networks subset.
+        """Local compose parse (Api without an executor, i.e. tests): PyYAML
+        when present, else the stdlib subset parser dockerctl.miniyaml.
 
         P3fix major 8: a PRESENT-but-unreadable file FAILS CLOSED with
         ComposeScopeError('compose_file_unreadable') — a PyYAML parse
@@ -208,45 +265,6 @@ class ApiComposeConfirm:
         the fail-closed readability guard (compose_scope module) runs on
         raw + doc in BOTH parse paths so PyYAML-available test semantics
         stay identical to prod."""
-        import re as _re
-
-        def _miniparse():
-            # indentation-based fallback: services.X.networks: [..] / network_mode
-            section = None
-            service = None
-            for line in raw.splitlines():
-                if not line.strip() or line.strip().startswith("#"):
-                    continue
-                indent = len(line) - len(line.lstrip(" "))
-                text = line.strip()
-                if indent == 0 and text.endswith(":"):
-                    section = text[:-1]
-                    service = None
-                    continue
-                if section == "services" and indent == 2 and text.endswith(":"):
-                    service = text[:-1]
-                    doc["services"].setdefault(service, {})
-                    continue
-                if section == "services" and service is not None and indent >= 4:
-                    m = _re.match(r"(networks|network_mode):\s*(.*)$", text)
-                    if m:
-                        key, value = m.group(1), m.group(2).strip()
-                        if key == "networks":
-                            names = []
-                            if value.startswith("["):
-                                inner = value.strip("[]")
-                                names = [n.strip() for n in inner.split(",") if n.strip()]
-                            elif value:
-                                names = [value]
-                            doc["services"][service].setdefault("networks", [])
-                            doc["services"][service]["networks"].extend(names)
-                        else:
-                            doc["services"][service]["network_mode"] = value
-                if section == "networks" and indent == 2 and text.endswith(":"):
-                    name = text[:-1]
-                    doc["networks"][name] = {}
-            return doc
-
         path = os.path.join(str(pinned_dir), str(compose_file))
         doc = {"services": {}, "networks": {}}
         try:
@@ -277,12 +295,21 @@ class ApiComposeConfirm:
                     "refused fail-closed"
                     % (str(compose_file), type(loaded).__name__),
                 )
-            doc = {
-                "services": loaded.get("services") or {},
-                "networks": loaded.get("networks") or {},
-            }
+            doc = loaded
         else:
-            doc = _miniparse()
+            try:
+                doc = miniyaml.parse(raw)
+            except miniyaml.MiniYamlError as exc:
+                raise ComposeScopeError(
+                    COMPOSE_FILE_UNREADABLE,
+                    "compose file %s uses YAML the local parser cannot verify (%s); "
+                    "refused fail-closed" % (str(compose_file), exc),
+                )
+            if not isinstance(doc, dict):
+                raise ComposeScopeError(
+                    COMPOSE_FILE_UNREADABLE,
+                    "compose file %s is not a mapping; refused fail-closed" % str(compose_file),
+                )
         compose_doc_readability(doc, raw)  # P3fix major 8 fail-closed guard
         return doc
 

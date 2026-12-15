@@ -116,7 +116,7 @@ def test_post_create_ttl_maps_503_run_ttl_expired():
         limiter=None,
         executor=executor,
         contract=True,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=["true", "echo", "sleep", "ls", "cat", "x"])  # task 07: default-deny,
     )
     threading.Timer(0.5, jumped.set).start()
 

@@ -74,15 +74,19 @@ def test_row3_argv_anchor_rejects_substring():
 
 @pytest.mark.parametrize("char", METACHARS)
 def test_row4_argv_rejects_metacharacters(char):
-    # Row 4: any argv element containing ; & | ` $ ( ) < > \n is rejected
-    # regardless of rules. Applies to /v1/exec and /v1/run argv alike.
+    # Row 4 (task 07, RV-21 - intentional change): metacharacters
+    # ; & | ` $ ( ) < > \n are rejected in argv[0] only, regardless of rules.
+    # docker exec never runs a shell, so later tokens are inert data and
+    # legitimate (grep 'a|b'). Applies to /v1/exec and /v1/run argv alike.
     from dockerctl.config import ArgvRuleError, build_argv_rules, validate_argv
 
-    rules = build_argv_rules({"prefix": "ls"})
+    rules = build_argv_rules({"prefix": "ls\nl%ss" % char})
     with pytest.raises(ArgvRuleError):
-        validate_argv(["ls", "a%sb" % char], rules)
+        validate_argv(["l%ss" % char], rules)
     with pytest.raises(ArgvRuleError):
-        validate_argv(["ls", "x", "y%s" % char], rules, endpoint="/v1/run")
+        validate_argv(["l%ss" % char, "x"], rules, endpoint="/v1/run")
+    assert validate_argv(["ls", "a%sb" % char], rules) is None
+    assert validate_argv(["ls", "x", "y%s" % char], rules, endpoint="/v1/run") is None
 
 
 def test_row5_argv_rejects_non_list():
