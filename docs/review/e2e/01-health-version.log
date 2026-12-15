@@ -1,8 +1,8 @@
-# scenario 01 run from container dctl-e2e-harness at 2026-12-15T18:11:17Z
+# scenario 01 run from container dctl-e2e-harness at 2026-12-15T21:33:48Z
 
 ========================================================================
 == 01 GET /health (no token) + GET /v1/version
-== at 2026-12-15T18:11:17Z
+== at 2026-12-15T21:33:48Z
 ========================================================================
 > GET https://172.21.0.1:18443/health
 >   Authorization: Bearer <none>
@@ -11,7 +11,7 @@
 <   "status": "ok"
 < }
 > GET https://172.21.0.1:18443/v1/version
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "version": "0.1.0",

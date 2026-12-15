@@ -1,55 +1,55 @@
-# scenario 19a run from container dctl-e2e-harness at 2026-12-15T18:13:21Z
+# scenario 19a run from container dctl-e2e-harness at 2026-12-15T21:35:47Z
 
 ========================================================================
 == 19a POST /v1/run dctl-e2e-alpine:sleeper ttl_s=60 (to be adopted across a daemon restart)
-== at 2026-12-15T18:13:21Z
+== at 2026-12-15T21:35:47Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/run
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 >   body: {"image": "dctl-e2e-alpine:sleeper", "argv": ["echo", "x"], "ttl_s": 60}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "35a41a713bb04828bf49f33e9e33d43f",
-<   "container_id": "8ba3cf264426ac65c9c8ce1335bf48384ac968f15f799abe1079a6113ab7aad7",
-<   "container": "dockerctl-run-35a41a71",
+<   "job_id": "ca8174df558048c4833581221e3a4e77",
+<   "container_id": "2a3656c53abf2f9286e8a8c537c4d59c11e6c9783b6f4cda374cabe98b6e1717",
+<   "container": "dockerctl-run-ca8174df",
 <   "network": "bob-harness-network"
 < }
 
-RESULT 19a: PASS -- run=202 {'job_id': '35a41a713bb04828bf49f33e9e33d43f', 'container_id': '8ba3cf264426ac65c9c8ce1335bf48384ac968f15f799abe1079a6113ab7aad7', 'container': 'dockerctl-run-35a41a71', 'network': 'bob-harness-network'}
+RESULT 19a: PASS -- run=202 {'job_id': 'ca8174df558048c4833581221e3a4e77', 'container_id': '2a3656c53abf2f9286e8a8c537c4d59c11e6c9783b6f4cda374cabe98b6e1717', 'container': 'dockerctl-run-ca8174df', 'network': 'bob-harness-network'}
 
-# HOST: run container = dockerctl-run-35a41a71; reconcile_completed lines so far = 1; daemon StartedAt = 2026-12-15T18:11:16.301340213Z
+# HOST: run container = dockerctl-run-ca8174df; reconcile_completed lines so far = 1; daemon StartedAt = 2026-12-15T21:33:47.431986097Z
 $ docker ps -a --filter name=dockerctl-run-
 NAMES                    STATUS                  job id
-dockerctl-run-35a41a71   Up Less than a second   35a41a713bb04828bf49f33e9e33d43f
+dockerctl-run-ca8174df   Up Less than a second   ca8174df558048c4833581221e3a4e77
 $ docker restart dctl-e2e-daemon
 dctl-e2e-daemon
-# scenario 19b run from container dctl-e2e-harness at 2026-12-15T18:13:24Z
+# scenario 19b run from container dctl-e2e-harness at 2026-12-15T21:35:50Z
 
 ========================================================================
 == 19b after the HOST restarted the daemon container: /health + version
-== at 2026-12-15T18:13:24Z
+== at 2026-12-15T21:35:50Z
 ========================================================================
 -- /health polled 1 time(s), last status 200
 > GET https://172.21.0.1:18443/v1/version
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "version": "0.1.0",
 <   "api": "1"
 < }
 > GET https://172.21.0.1:18443/v1/jobs
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "jobs": []
 < }
 
 RESULT 19b: PASS -- health=200; version=200; jobs=200
-# HOST: daemon StartedAt after = 2026-12-15T18:13:23.9777848Z, second daemon_started seen=1
-# HOST: reconcile_completed lines now = 2; last: {"ts":"2026-12-15T18:13:24.370843+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":1,"reaped":0,"skipped":0}}
+# HOST: daemon StartedAt after = 2026-12-15T21:35:49.850688834Z, second daemon_started seen=1
+# HOST: reconcile_completed lines now = 2; last: {"ts":"2026-12-15T21:35:50.173914+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":1,"reaped":0,"skipped":0}}
 $ docker ps -a --filter name=dockerctl-run-
 NAMES                    STATUS         job id
-dockerctl-run-35a41a71   Up 3 seconds   35a41a713bb04828bf49f33e9e33d43f
-HOST RESULT 19: PASS -- after restart reconcile_completed adopted=1; dockerctl-run-35a41a71 Up 3 seconds still present (adopted, not reaped)
-$ docker rm -f dockerctl-run-35a41a71   # test cleanup: runs have no DELETE route
-dockerctl-run-35a41a71
+dockerctl-run-ca8174df   Up 3 seconds   ca8174df558048c4833581221e3a4e77
+HOST RESULT 19: PASS -- after restart reconcile_completed adopted=1; dockerctl-run-ca8174df Up 3 seconds still present (adopted, not reaped)
+$ docker rm -f dockerctl-run-ca8174df   # test cleanup: runs have no DELETE route
+dockerctl-run-ca8174df

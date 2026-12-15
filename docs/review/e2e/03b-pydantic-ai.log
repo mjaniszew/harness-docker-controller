@@ -2,36 +2,36 @@
 # pip exit=0
 Name: pydantic-ai-slim
 Version: 2.81.0
-# HOST: dctl-e2e-victim id=661877f17b83 state=running
-# scenario 03b run from container dctl-e2e-harness at 2026-12-15T18:11:55Z
+# HOST: dctl-e2e-victim id=decdeb1fdac1 state=running
+# scenario 03b run from container dctl-e2e-harness at 2026-12-15T21:34:25Z
 
 ========================================================================
 == 03b pydantic-ai DockerCtl capability (FunctionModel) against the real daemon
-== at 2026-12-15T18:11:56Z
+== at 2026-12-15T21:34:25Z
 ========================================================================
 pydantic_ai 2.81.0
 -- (i) docker_health + list_containers
    tool-call   docker_health id=e2e03b-health args={}
    tool-call   list_containers id=e2e03b-list args={}
    tool-return docker_health id=e2e03b-health -> {'ok': True, 'status': 200, 'body': {'status': 'ok'}, 'error': None}
-   tool-return list_containers id=e2e03b-list -> {'ok': True, 'status': 200, 'body': {'containers': [{'name': 'dctl-e2e-harness', 'id': '8e262880581b', 'image': 'dctl-e2e-harness:v1', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}, {'name': 'dctl-e2e-victim', 'id': '661877f17b83', 'image': 'alpine:latest', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}, {'name': 'dctl-e2e-target', 'id': '4341de31ff2c', 'image': 'alpine:latest', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}]}, 'error': None}
+   tool-return list_containers id=e2e03b-list -> {'ok': True, 'status': 200, 'body': {'containers': [{'name': 'dctl-e2e-harness', 'id': '8f28b4e83ea0', 'image': 'dctl-e2e-harness:v1', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}, {'name': 'dctl-e2e-victim', 'id': 'decdeb1fdac1', 'image': 'alpine:latest', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}, {'name': 'dctl-e2e-target', 'id': '53ee1c5f145f', 'image': 'alpine:latest', 'state': 'running', 'owned': False, 'network': 'bob-harness-network'}]}, 'error': None}
    text        read-only checks done
 
 RESULT 03b-i: PASS -- docker_health ok=True; list_containers ok=True (3 containers, victim listed=True); output='read-only checks done'
 -- (ii) phase 1: create_sandbox, then remove_container(dctl-e2e-victim) (confirm-gated)
    tool-call   create_sandbox id=e2e03b-sbx args={'image': 'dctl-e2e-alpine:sleeper', 'argv': ['echo', 'x'], 'name_suffix': 'pai03b'}
-   tool-return create_sandbox id=e2e03b-sbx -> {'ok': True, 'status': 201, 'body': {'container': 'dockerctl-sbx-pai03b', 'container_id': '728dea2251b6d54c6d3e0ed4c0dacaa297711cec32e81158bc859d7e02e9be7c', 'network': 'bob-harness-network'}, 'error': None}
+   tool-return create_sandbox id=e2e03b-sbx -> {'ok': True, 'status': 201, 'body': {'container': 'dockerctl-sbx-pai03b', 'container_id': '840cf14731fc45909af2ec2643773d240ea0d799b77d54c6d019db3132557d73', 'network': 'bob-harness-network'}, 'error': None}
    tool-call   remove_container id=e2e03b-victim args={'name': 'dctl-e2e-victim'}
-   output type=DeferredToolRequests approvals=['e2e03b-victim'] metadata={'intent_id': 'int-fd1534be2a302dfe6aff44d0', 'op': 'containers.delete', 'approve_command': 'dockerctl-confirm approve int-fd1534be2a302dfe6aff44d0'}
+   output type=DeferredToolRequests approvals=['e2e03b-victim'] metadata={'intent_id': 'int-877ddcd2763b252459f5e0ea', 'op': 'containers.delete', 'approve_command': 'dockerctl-confirm approve int-877ddcd2763b252459f5e0ea'}
 
-RESULT 03b-phase1: PASS -- sandbox=dockerctl-sbx-pai03b; run ended with DeferredToolRequests approvals=['e2e03b-victim'] intent=int-fd1534be2a302dfe6aff44d0 op=containers.delete
--- waiting for the HOST to approve int-fd1534be2a302dfe6aff44d0 (signal file /e2e-shared/pai_approved)
+RESULT 03b-phase1: PASS -- sandbox=dockerctl-sbx-pai03b; run ended with DeferredToolRequests approvals=['e2e03b-victim'] intent=int-877ddcd2763b252459f5e0ea op=containers.delete
+-- waiting for the HOST to approve int-877ddcd2763b252459f5e0ea (signal file /e2e-shared/pai_approved)
 
-# HOST: phase 1 ended with intent int-fd1534be2a302dfe6aff44d0; dctl-e2e-victim state=running (must still exist)
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list --state-dir /private/tmp/dctl-e2e.vtuzRu/state
-int-fd1534be2a302dfe6aff44d0  pending_approval containers.delete expires=2026-12-15T18:21:57Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"container": "dctl-e2e-victim"}
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve int-fd1534be2a302dfe6aff44d0 --state-dir /private/tmp/dctl-e2e.vtuzRu/state
-approved int-fd1534be2a302dfe6aff44d0
+# HOST: phase 1 ended with intent int-877ddcd2763b252459f5e0ea; dctl-e2e-victim state=running (must still exist)
+$ docker exec dctl-e2e-daemon dockerctl-confirm list --state-dir /private/tmp/dctl-e2e.Hej2kL/state
+int-877ddcd2763b252459f5e0ea  pending_approval containers.delete expires=2026-12-15T21:44:26Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"container": "dctl-e2e-victim"}
+$ docker exec dctl-e2e-daemon dockerctl-confirm approve int-877ddcd2763b252459f5e0ea --state-dir /private/tmp/dctl-e2e.Hej2kL/state
+approved int-877ddcd2763b252459f5e0ea
 # exit=0
 -- (ii) phase 2: resume with DeferredToolResults(approvals={e2e03b-victim: True}, metadata=requests.metadata)
    tool-return remove_container id=e2e03b-victim -> {'ok': True, 'status': 200, 'body': {'container': 'dctl-e2e-victim', 'removed': True}, 'error': None}
@@ -42,7 +42,7 @@ approved int-fd1534be2a302dfe6aff44d0
 RESULT 03b: PASS -- resumed: remove_container(dctl-e2e-victim) -> ok=True body={'container': 'dctl-e2e-victim', 'removed': True}; remove_container(dockerctl-sbx-pai03b) (owned) -> ok=True body={'container': 'dockerctl-sbx-pai03b', 'removed': True}; tool calls=['create_sandbox', 'remove_container', 'remove_container']; output='victim removed after host approval; sandbox cleaned up'
 
 # HOST EVIDENCE: docker events (destroy) for dctl-e2e-victim during 03b
-1797358318437526802 destroy name=dctl-e2e-victim
+1797370467383276504 destroy name=dctl-e2e-victim
 $ docker ps -a --filter name=dctl-e2e-victim --filter name=dockerctl-sbx-pai03b
 NAMES     STATUS
 HOST RESULT 03b: PASS -- dctl-e2e-victim still running after phase 1, destroyed exactly once (1 destroy event) after the host-approved resume; sandbox dockerctl-sbx-pai03b gone

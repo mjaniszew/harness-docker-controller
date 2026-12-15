@@ -1,30 +1,31 @@
-[18:11:06] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
-[18:11:06] docker server 29.4.3 / Docker Desktop
-[18:11:06] pulling python:3.13-slim (will be removed at exit)
-[18:11:10] pulling docker:cli (will be removed at exit)
-[18:11:14] harness images: v1=2fd01de66f42 v2=252208623dbd bad=5346e822c135
-[18:11:14] tmp=/private/tmp/dctl-e2e.vtuzRu
-[18:11:15] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
+[21:33:36] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
+[21:33:37] docker server 29.4.3 / Docker Desktop
+[21:33:37] pulling docker:cli (will be removed at exit)
+[21:33:42] harness images: v1=b30165e9babb v2=b8abcdeb2d15 bad=de1298e9a595
+[21:33:42] tmp=/private/tmp/dctl-e2e.Hej2kL
+[21:33:42] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
 server.crt: OK
-[18:11:15] agent token generated (prefix d9f40a..., redacted)
+[21:33:42] agent token generated (prefix af1a93..., redacted)
  Container dctl-e2e-harness Creating 
  Container dctl-e2e-harness Created 
  Container dctl-e2e-harness Starting 
  Container dctl-e2e-harness Started 
+[21:33:43] E2E_DAEMON=image: building dctl-e2e-dockerctl:t09
+sha256:58cb5cbafbe64783e02d3d08c91902207626fc779d3fbaa8fdbe96cebe2f7069
 $ docker ps --filter name=dctl-e2e
-NAMES               IMAGE                 STATUS                                     NETWORKS
-dctl-e2e-daemon     python:3.13-slim      Up Less than a second                      host
-dctl-e2e-harness    dctl-e2e-harness:v1   Up Less than a second (health: starting)   bob-harness-network
-dctl-e2e-outsider   python:3.13-slim      Up Less than a second                      dctl-e2e-other
-dctl-e2e-victim     alpine:latest         Up Less than a second                      bob-harness-network
-dctl-e2e-target     alpine:latest         Up Less than a second                      bob-harness-network
+NAMES               IMAGE                    STATUS                                     NETWORKS
+dctl-e2e-daemon     dctl-e2e-dockerctl:t09   Up Less than a second (health: starting)   host
+dctl-e2e-harness    dctl-e2e-harness:v1      Up 4 seconds (health: starting)            bob-harness-network
+dctl-e2e-outsider   python:3.13-slim         Up 4 seconds                               dctl-e2e-other
+dctl-e2e-victim     alpine:latest            Up 4 seconds                               bob-harness-network
+dctl-e2e-target     alpine:latest            Up 4 seconds                               bob-harness-network
 dctl-e2e-harness ip: bob-harness-network=172.21.0.4 
 dctl-e2e-target ip: bob-harness-network=172.21.0.2 
 dctl-e2e-outsider ip: dctl-e2e-other=172.22.0.2 
-{"ts":"2026-12-15T18:11:16.601044+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
-{"ts":"2026-12-15T18:11:16.663116+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
-{"ts":"2026-12-15T18:11:16.732456+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
-[18:11:17] daemon started; listeners per log above; base url https://172.21.0.1:18443
+{"ts":"2026-12-15T21:33:47.752809+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
+{"ts":"2026-12-15T21:33:47.777763+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
+{"ts":"2026-12-15T21:33:47.801102+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
+[21:33:48] daemon started; listeners per log above; base url https://172.21.0.1:18443
 daemon ready
-[18:13:27] scenarios complete
-[18:13:27] cleanup (script rc=0)
+[21:35:52] scenarios complete
+[21:35:52] cleanup (script rc=0)

@@ -1,12 +1,12 @@
-# HOST: before: config.image=dctl-e2e-harness:v2 image.id=sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f started=2026-12-15T18:12:58.840099469Z health=healthy; bad id=sha256:5346e822c13527d173250d36cfb692ff1224dde25e4c3e42675fc5026db53792
-# scenario 16a run from container dctl-e2e-harness at 2026-12-15T18:13:06Z
+# HOST: before: config.image=dctl-e2e-harness:v2 image.id=sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4 started=2026-12-15T21:35:24.998104795Z health=healthy; bad id=sha256:de1298e9a595d6ee1873d997bdddba67f991751a71c234f0109444d64df146d6
+# scenario 16a run from container dctl-e2e-harness at 2026-12-15T21:35:32Z
 
 ========================================================================
 == 16a POST /v1/self/update image=dctl-e2e-harness:bad -> confirm_required
-== at 2026-12-15T18:13:06Z
+== at 2026-12-15T21:35:32Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/self/update
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 >   body: {"image": "dctl-e2e-harness:bad"}
 < 403  (Content-Type: application/json)
 < {
@@ -14,7 +14,7 @@
 <     "code": "confirm_required",
 <     "message": "self-update of dctl-e2e-harness to dctl-e2e-harness:bad requires host-side approval",
 <     "fields": {
-<       "intent_id": "int-1c312ee3edc198e92ecb1618"
+<       "intent_id": "int-09b16b77d981afde688d1835"
 <     }
 <   }
 < }
@@ -22,65 +22,65 @@
 RESULT 16a: PASS -- self/update(no token)=403 confirm_required intent=True
 
 # HOST: operator approves the self-update intent via dockerctl-confirm
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list --state-dir /private/tmp/dctl-e2e.vtuzRu/state
-int-6e71b8ec35e7bdf5030e7215  pending_approval compose.down     expires=2026-12-15T18:22:38Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "down", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-1ad3c74d6c35e733086368ff  pending_approval compose.down     expires=2026-12-15T18:22:38Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "down", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-92c7585fe598f3ac2e6c53e2  pending_approval compose.up       expires=2026-12-15T18:22:40Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "up", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-e509a7ddc189ab28e907f4aa  pending_approval containers.delete expires=2026-12-15T18:22:53Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"container": "dctl-e2e-target"}
-int-1c312ee3edc198e92ecb1618  pending_approval self.update      expires=2026-12-15T18:23:06Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"container": "dctl-e2e-harness", "image": "dctl-e2e-harness:bad", "model_digest": "283624ced2fda894b7c3d509914fe1a325a23c74abe9b9ab68d63b08a2bf001c"}
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve int-1c312ee3edc198e92ecb1618 --state-dir /private/tmp/dctl-e2e.vtuzRu/state
-approved int-1c312ee3edc198e92ecb1618
+$ docker exec dctl-e2e-daemon dockerctl-confirm list --state-dir /private/tmp/dctl-e2e.Hej2kL/state
+int-cde95dba5859d2690a46bbfb  pending_approval compose.down     expires=2026-12-15T21:45:06Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"action": "down", "model_digest": "aa050c2d5850ec6f47cc0a287d0d8d234cd7b61ccb5cab0ce06b0aac39b81ac1", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-d9c673383acc5b7ecc25ec9e  pending_approval compose.down     expires=2026-12-15T21:45:06Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"action": "down", "model_digest": "aa050c2d5850ec6f47cc0a287d0d8d234cd7b61ccb5cab0ce06b0aac39b81ac1", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-934fde4b914721f7766dfd98  pending_approval compose.up       expires=2026-12-15T21:45:07Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"action": "up", "model_digest": "aa050c2d5850ec6f47cc0a287d0d8d234cd7b61ccb5cab0ce06b0aac39b81ac1", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-921c78b60f3906a59c32160e  pending_approval containers.delete expires=2026-12-15T21:45:20Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"container": "dctl-e2e-target"}
+int-09b16b77d981afde688d1835  pending_approval self.update      expires=2026-12-15T21:45:32Z owner=config:3caf56e0689cc9bb6a308bc47018f58b683af4594eb9058718271cceb94b757e payload={"container": "dctl-e2e-harness", "image": "dctl-e2e-harness:bad", "model_digest": "11f8ac2b144c838183b7559df3b4f38df53940cb10dd3ca49c9818a5ce3f02dc"}
+$ docker exec dctl-e2e-daemon dockerctl-confirm approve int-09b16b77d981afde688d1835 --state-dir /private/tmp/dctl-e2e.Hej2kL/state
+approved int-09b16b77d981afde688d1835
 # exit=0
-# scenario 16b run from container dctl-e2e-harness at 2026-12-15T18:13:06Z
+# scenario 16b run from container dctl-e2e-harness at 2026-12-15T21:35:33Z
 
 ========================================================================
 == 16b after HOST approval: redeem token -> POST /v1/self/update with token
-== at 2026-12-15T18:13:07Z
+== at 2026-12-15T21:35:33Z
 ========================================================================
-> POST https://172.21.0.1:18443/v1/confirm {"intent_id": 'int-1c312ee3edc198e92ecb1618'}
-< 201 confirmation_token=Z_GQSy...(redacted, len=43)
+> POST https://172.21.0.1:18443/v1/confirm {"intent_id": 'int-09b16b77d981afde688d1835'}
+< 201 confirmation_token=QzNfx1...(redacted, len=43)
 > POST https://172.21.0.1:18443/v1/self/update
->   body: {"image": "dctl-e2e-harness:bad", "confirmation_token": "Z_GQSy...(redacted, len=43)"}
-< 202 {"job_id": "ce658d7b9ba14c1ca327672b9eca0405", "container": "dctl-e2e-harness", "image": "dctl-e2e-harness:bad"}
+>   body: {"image": "dctl-e2e-harness:bad", "confirmation_token": "QzNfx1...(redacted, len=43)"}
+< 202 {"job_id": "22c48fa605bd4712a965926bedf07c97", "container": "dctl-e2e-harness", "image": "dctl-e2e-harness:bad"}
 
 RESULT 16b: PASS -- token=201; self/update(with token)=202 image=dctl-e2e-harness:bad
 # HOST: self-update job wait: done
-# HOST: after: config.image=dctl-e2e-harness:last-good image.id=sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f started=2026-12-15T18:13:14.393569546Z health=healthy
-# HOST: dctl-e2e-harness:last-good id=sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f  (v2 id=sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f)
-$ cat /private/tmp/dctl-e2e.vtuzRu/state/last-good.jsonl
-{"inflight":true,"ts":"2026-12-15T18:12:58.533562+00:00"}
-{"tag":"dctl-e2e-harness:v1","digest":"sha256:2fd01de66f424982a8e0e814999a4cf234fd7c3c8fb362b6a28924a2e9b510d2","ts":1797358378.534362,"event":"update-started"}
-{"tag":"dctl-e2e-harness:v1","digest":"sha256:2fd01de66f424982a8e0e814999a4cf234fd7c3c8fb362b6a28924a2e9b510d2","ts":1797358385.184873,"event":"update-done"}
-{"inflight":false,"ts":"2026-12-15T18:13:05.186079+00:00"}
-{"inflight":true,"ts":"2026-12-15T18:13:07.497224+00:00"}
-{"tag":"dctl-e2e-harness:v2","digest":"sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f","ts":1797358387.49782,"event":"update-started"}
-{"tag":"dctl-e2e-harness:last-good","digest":"sha256:252208623dbdb8e05a1ab77811d6b054930f620205a72fa84cf8eae342d31b3f","ts":1797358400.729527,"event":"rollback"}
-{"inflight":false,"ts":"2026-12-15T18:13:20.730572+00:00"}
-HOST RESULT 16: PASS -- rollback event recorded; harness runs dctl-e2e-harness:last-good (252208623dbd == v2), health=healthy
-# scenario 16c run from container dctl-e2e-harness at 2026-12-15T18:13:20Z
+# HOST: after: config.image=dctl-e2e-harness:last-good image.id=sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4 started=2026-12-15T21:35:40.04891251Z health=healthy
+# HOST: dctl-e2e-harness:last-good id=sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4  (v2 id=sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4)
+$ cat /private/tmp/dctl-e2e.Hej2kL/state/last-good.jsonl
+{"inflight":true,"ts":"2026-12-15T21:35:24.787752+00:00"}
+{"tag":"dctl-e2e-harness:v1","digest":"sha256:b30165e9babb76e3d4c30c1f7ce2b48bbf0a50d425108eb27b3b23b3b6109180","ts":1797370524.788493,"event":"update-started"}
+{"tag":"dctl-e2e-harness:v1","digest":"sha256:b30165e9babb76e3d4c30c1f7ce2b48bbf0a50d425108eb27b3b23b3b6109180","ts":1797370531.203168,"event":"update-done"}
+{"inflight":false,"ts":"2026-12-15T21:35:31.204856+00:00"}
+{"inflight":true,"ts":"2026-12-15T21:35:33.438443+00:00"}
+{"tag":"dctl-e2e-harness:v2","digest":"sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4","ts":1797370533.439046,"event":"update-started"}
+{"tag":"dctl-e2e-harness:last-good","digest":"sha256:b8abcdeb2d15c5ed9801864d9ef78b9d8fff108f7105cc7d4131a3c9ad669eb4","ts":1797370546.264618,"event":"rollback"}
+{"inflight":false,"ts":"2026-12-15T21:35:46.265781+00:00"}
+HOST RESULT 16: PASS -- rollback event recorded; harness runs dctl-e2e-harness:last-good (b8abcdeb2d15 == v2), health=healthy
+# scenario 16c run from container dctl-e2e-harness at 2026-12-15T21:35:46Z
 
 ========================================================================
 == 16c self-update job, polled from the recreated harness
-== at 2026-12-15T18:13:21Z
+== at 2026-12-15T21:35:47Z
 ========================================================================
 -- /health polled 1 time(s), last status 200
--- final poll of job ce658d7b9ba14c1ca327672b9eca0405:
-> GET https://172.21.0.1:18443/v1/exec/ce658d7b9ba14c1ca327672b9eca0405
->   Authorization: Bearer d9f40a...(redacted, len=64)
+-- final poll of job 22c48fa605bd4712a965926bedf07c97:
+> GET https://172.21.0.1:18443/v1/exec/22c48fa605bd4712a965926bedf07c97
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "ce658d7b9ba14c1ca327672b9eca0405",
+<   "job_id": "22c48fa605bd4712a965926bedf07c97",
 <   "kind": "self-update",
 <   "state": "exited",
 <   "exit_code": 1,
-<   "created_at": "2026-12-15T18:13:07.392217+00:00",
-<   "duration_ms": 13338,
+<   "created_at": "2026-12-15T21:35:33.396181+00:00",
+<   "duration_ms": 12870,
 <   "bytes_out": 388,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/ce658d7b9ba14c1ca327672b9eca0405/stream
->   Authorization: Bearer d9f40a...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/22c48fa605bd4712a965926bedf07c97/stream
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stdout","data":"running image dctl-e2e-harness:v2 -> rollback tag dctl-e2e-harness:last-good\n"}
 < {"seq":2,"byte_offset":77,"stream":"stdout","data":"recreate harness with dctl-e2e-harness:bad\n"}
@@ -95,6 +95,6 @@ HOST RESULT 16: PASS -- rollback event recorded; harness runs dctl-e2e-harness:l
 < {"seq":11,"byte_offset":312,"stream":"stdout","data":"health: healthy\n"}
 < {"seq":12,"byte_offset":328,"stream":"stdout","data":"rollback: dctl-e2e-harness:last-good (health=True)\n"}
 < {"seq":13,"byte_offset":379,"stream":"stdout","data":"rollback\n"}
-< {"exit_code":1,"duration_ms":13338}
+< {"exit_code":1,"duration_ms":12870}
 
-RESULT 16c: PASS -- health=200; job=('exited', 1); stream has 'rollback'=True; terminal={'exit_code': 1, 'duration_ms': 13338}
+RESULT 16c: PASS -- health=200; job=('exited', 1); stream has 'rollback'=True; terminal={'exit_code': 1, 'duration_ms': 12870}

@@ -1,34 +1,34 @@
-# HOST: dctl-e2e-target StartedAt BEFORE = 2026-12-15T18:11:15.72453488Z
-# scenario 13 run from container dctl-e2e-harness at 2026-12-15T18:12:53Z
+# HOST: dctl-e2e-target StartedAt BEFORE = 2026-12-15T21:33:42.793706886Z
+# scenario 13 run from container dctl-e2e-harness at 2026-12-15T21:35:20Z
 
 ========================================================================
 == 13 POST /v1/containers/dctl-e2e-target/restart
-== at 2026-12-15T18:12:53Z
+== at 2026-12-15T21:35:20Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/containers/dctl-e2e-target/restart
->   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "59b4e68666384120a2db0a06d3f688a5",
+<   "job_id": "7b3df98838664f3b8d8d97d729d0f650",
 <   "container": "dctl-e2e-target",
 <   "action": "restart"
 < }
--- final poll of job 59b4e68666384120a2db0a06d3f688a5:
-> GET https://172.21.0.1:18443/v1/exec/59b4e68666384120a2db0a06d3f688a5
->   Authorization: Bearer d9f40a...(redacted, len=64)
+-- final poll of job 7b3df98838664f3b8d8d97d729d0f650:
+> GET https://172.21.0.1:18443/v1/exec/7b3df98838664f3b8d8d97d729d0f650
+>   Authorization: Bearer af1a93...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "59b4e68666384120a2db0a06d3f688a5",
+<   "job_id": "7b3df98838664f3b8d8d97d729d0f650",
 <   "kind": "container-restart",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T18:12:53.806304+00:00",
-<   "duration_ms": 225,
+<   "created_at": "2026-12-15T21:35:20.615029+00:00",
+<   "duration_ms": 229,
 <   "bytes_out": 16,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
 
-RESULT 13: PASS -- restart=202 {'job_id': '59b4e68666384120a2db0a06d3f688a5', 'container': 'dctl-e2e-target', 'action': 'restart'} job=('exited', 0)
-# HOST: dctl-e2e-target StartedAt AFTER  = 2026-12-15T18:12:53.939752258Z running=true
-HOST RESULT 13: PASS -- StartedAt changed 2026-12-15T18:11:15.72453488Z -> 2026-12-15T18:12:53.939752258Z
+RESULT 13: PASS -- restart=202 {'job_id': '7b3df98838664f3b8d8d97d729d0f650', 'container': 'dctl-e2e-target', 'action': 'restart'} job=('exited', 0)
+# HOST: dctl-e2e-target StartedAt AFTER  = 2026-12-15T21:35:20.718866334Z running=true
+HOST RESULT 13: PASS -- StartedAt changed 2026-12-15T21:33:42.793706886Z -> 2026-12-15T21:35:20.718866334Z

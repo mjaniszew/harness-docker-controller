@@ -14,10 +14,10 @@ services:
       E2E_VICTIM: "dctl-e2e-victim"
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
-      - /private/tmp/dctl-e2e.vtuzRu/harness/client:/opt/client:ro
-      - /private/tmp/dctl-e2e.vtuzRu/harness/scenarios.py:/opt/e2e/scenarios.py:ro
-      - /private/tmp/dctl-e2e.vtuzRu/secrets:/run/secrets/dockerctl:ro
-      - /private/tmp/dctl-e2e.vtuzRu/shared:/e2e-shared
+      - /private/tmp/dctl-e2e.Hej2kL/harness/client:/opt/client:ro
+      - /private/tmp/dctl-e2e.Hej2kL/harness/scenarios.py:/opt/e2e/scenarios.py:ro
+      - /private/tmp/dctl-e2e.Hej2kL/secrets:/run/secrets/dockerctl:ro
+      - /private/tmp/dctl-e2e.Hej2kL/shared:/e2e-shared
     healthcheck:
       test: ["CMD", "python", "-c", "import os,sys; sys.exit(1 if os.path.exists('/BAD') else 0)"]
       interval: 2s
