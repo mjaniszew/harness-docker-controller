@@ -446,3 +446,47 @@ Membership is re-checked inside the executor seam right before acting.
 | `POST /v1/self/restart` | restarts the **caller**, resolved from its peer IP (`403 self_target_required` otherwise). Returns `202 {job_id, container, restarting: true}`. `docker restart -t 10` runs about 1 s later, so the response is delivered first. The client then polls `/health`, absorbing the one 403 after recreate (section C) |
 | `POST /v1/self/update {image}` | section D |
 
+### Q. Runtime limits, streaming and restart recovery (task 06)
+
+Connection and request bounds (`[server]`):
+
+| Key | Default | Effect |
+|---|---|---|
+| `handshake_timeout_s` | 10 | TLS handshake deadline. The handshake runs in the connection's own worker thread (the listening socket is plain TCP), so an idle or slow peer only occupies one worker until this timeout and never stalls the listener |
+| `max_connections` | 64 | concurrent connection workers; when saturated, new connections are closed immediately |
+| `max_body_bytes` | 1048576 | larger `Content-Length` → `413 body_too_large`, answered **without reading** the body and with the connection closed. A malformed `Content-Length` → `400 invalid_argument` |
+
+The source-network gate runs **before** any body byte is read, so a
+non-member peer gets the audited `403 source_network_denied` and its body is
+never consumed. The gate still runs after the TLS handshake, so non-members
+receive a structured 403 rather than a TCP reset.
+
+Streaming (`[limits] max_streams`, default 16):
+- `GET /v1/exec/{id}/stream` and `GET /v1/logs?follow=1` are written with
+  chunked transfer encoding as events arrive (NDJSON lines, shapes unchanged).
+- More than `max_streams` concurrent streams → `429 too_many_streams`.
+- Every stream ends by `[limits] follow_timeout_s` at the latest.
+
+`GET /v1/logs`:
+- Charged to the control rate bucket.
+- New `since` query parameter (seconds, or an RFC3339 timestamp).
+- `follow` polls `docker logs --timestamps` at most every 0.5 s and emits only
+  lines it hasn't sent yet. The sliding tail window no longer stalls the
+  follow. Timestamps are stripped from `data`.
+
+Restart recovery (boot reconcile):
+- The daemon lists `docker ps -a --no-trunc --filter
+  label=dockerctl.owner=dockerctl` (NDJSON).
+- **Adopted:** `dockerctl-run-*`/`dockerctl-job-*` with a `dockerctl.job_id`
+  label. They're registered as reconciled jobs, and running ones hold an
+  adoption slot until they finish.
+- **Reaped** (`rm -f`): owned-prefix containers without a job id.
+- **Skipped:** everything else, including the agent's `dockerctl-sbx-*`
+  sandboxes, which survive daemon restarts untouched.
+- The result is logged as `reconcile_completed {adopted, reaped, skipped}`.
+
+Known limitation: an adopted `/v1/run` container loses its output-capture and
+TTL epilogue, because that belonged to the previous daemon process. The
+container keeps running until it exits on its own and is then left in place
+(visible in `docker ps -a`); remove it on the host with `docker rm`.
+

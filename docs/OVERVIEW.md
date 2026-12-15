@@ -83,6 +83,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 11. Confirm gate approval (dockerctl-confirm): RUNBOOK section M.
 12. `/v1/run` ephemeral containers (body, limits, errors): RUNBOOK section N.
 13. Container lifecycle + self restart/update routes: RUNBOOK sections P and D.
+14. Runtime limits, chunked streaming, restart recovery: RUNBOOK section Q.
 
 ## Pointers
 
