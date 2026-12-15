@@ -5,7 +5,9 @@
 # Run from the repo root:  bash examples/client_examples.sh
 #
 # Safety notes:
-#   - GET-only surface (health, jobs); no rm, no sudo, no daemon mutation.
+#   - Read-only by default (health, version, jobs, containers). The
+#     mutating calls below are printed as COMMENTS only (copy them
+#     deliberately); every mutating subcommand carries an Idempotency-Key.
 #   - No secrets echoed: the CLI and the tool wrapper never print token or
 #     Authorization material, and this script only echoes their structured
 #     output (status/error/guidance/degraded fields).
@@ -103,3 +105,20 @@ echo "DOCKERCTL_SECRETS_DIR=${DOCKERCTL_SECRETS_DIR}"
 echo "DOCKERCTL_CA_FILE=${DOCKERCTL_CA_FILE}"
 echo "running: \"\$DOCKERCTL\" health  (equivalent to --base-url/--secrets-dir/--ca-file flags)"
 "$DOCKERCTL" health
+
+# ---- full surface (task 04): read-only calls run, mutating ones are shown ----
+"${DOCKERCTL}" version || true
+"${DOCKERCTL}" containers || true
+cat <<'EOF2'
+# Mutating examples (run deliberately):
+#   dockerctl exec bob-the-agent -- ls /workspace        # then: dockerctl exec-stream <job_id>
+#   dockerctl run dctl-test:1 --ttl-s 120 -- pytest -q   # throwaway container in your network
+#   dockerctl sandbox-create python:3.13-slim --name-suffix lab --argv '["sleep","3600"]'
+#   dockerctl container-delete dockerctl-sbx-lab
+#   dockerctl self-restart                               # then poll: dockerctl health
+#   dockerctl self-update bob-the-agent:1.2.3            # 403 confirm_required -> host approves:
+#       (host)  dockerctl-confirm approve <intent_id>
+#   dockerctl confirm-redeem <intent_id>                 # -> confirmation_token
+#   dockerctl self-update bob-the-agent:1.2.3 --confirmation-token <token>
+EOF2
+

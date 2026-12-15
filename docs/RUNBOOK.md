@@ -293,15 +293,47 @@ Approval (digest gate):
 The former M4 deviation (driver unwired) is resolved: `POST /v1/self/update`
 runs the fixed driver as a daemon job (section D).
 
-### K. Hermes tool usage
+### K. Agent-side client, CLI, Hermes and pydantic-ai (task 04)
 
-hermes/dockerctl_tool.py exposes health()/jobs() thin wrappers (no policy);
-required paths as in the module docstring (/run/secrets/dockerctl read-only
-mount with token and ca.crt; base URL https://GATEWAY-HOST:8443); guidance
-text comes from the client unchanged. The CLI (client/dockerctl) offers
-health + jobs subcommands with --base-url/--secrets-dir/--ca-file/
---timeout-s/--max-retries/--backoff-s/--backoff-max-s/--per-request-timeout-s
-flags; failures emit structured JSON on stderr with exit 1.
+All four surfaces cover **every** daemon route. `dockerctl/routes.py` is the
+route table, and a test fails if any surface misses a route.
+
+| Surface | Where | Notes |
+|---|---|---|
+| Python client | `client/dockerctl_client.py` | stdlib only and copyable into an image; one method per route (`exec`, `exec_stream`, `run`, `logs`, `compose`, `confirm_redeem`, `containers`, `sandbox_create`, `container_*`, `self_restart`, `self_update`, ...) |
+| CLI | `client/dockerctl` | one subcommand per method (`exec-status`, `sandbox-create`, `container-delete`, ...); argv after `--`; JSON output, rc 0/1/2 |
+| Hermes | `hermes/dockerctl_tool.py` | one thin function per method, returning the `ClientResult` fields as a dict |
+| pydantic-ai | `client/pydantic_ai_dockerctl.py` | optional (`pip install pydantic-ai-slim`, verified with 2.81.0): `DockerCtl` capability with 15 tools |
+| Skill | `skills/dockerctl/SKILL.md` | for the `Skills` capability of `pydantic-ai-harness[skills]`: `Skills('<dir containing dockerctl/>')` |
+
+Connection and trust:
+- Base URL `https://GATEWAY:8443`.
+- Token: re-read per attempt from `token`, `<secrets_dir>/token`, or
+  `/run/secrets/dockerctl/token`.
+- **CA**: `ca_file`, else `<secrets_dir>/ca.crt`, else `/run/secrets/dockerctl/ca.crt`.
+  An `https` URL with no CA **fails closed** (`no_ca`) and never uses system trust.
+
+Retries and idempotency:
+- GETs are retried with backoff. **POST/DELETE are retried only with an
+  `Idempotency-Key`**; every helper and CLI subcommand sends one (`--idempotency-key`
+  to pin it).
+- The daemon caches the first **2xx** response per (identity, key) for 600 s:
+  - the same request replays it (`Idempotent-Replay: true`) without executing again
+  - a different request with the same key, or one while the first is in flight,
+    gets `409 idempotency_conflict`
+  - 4xx/5xx responses are not cached
+
+pydantic-ai approval flow:
+1. A gated call (`remove_container` of a configured container, `compose`
+   down/deploy/changed model, `recreate_container` with an image, `update_self`)
+   ends the run with `DeferredToolRequests`. Its metadata holds `intent_id` and
+   `approve_command`.
+2. A human runs that command on the host: `dockerctl-confirm approve <id>`.
+3. Resume with `DeferredToolResults(approvals={tool_call_id: True},
+   metadata=requests.metadata)`. The tool redeems the intent and replays the
+   call exactly once, with `Idempotency-Key = tool_call_id`.
+
+The agent can never approve.
 
 ### L. Secrets hygiene
 

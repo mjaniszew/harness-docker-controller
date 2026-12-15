@@ -23,6 +23,11 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
   optional operable `network`, `[run]` resource/security limits, owned
   `dockerctl-run-*` containers reachable by logs/exec while alive; RUNBOOK
   section N), TTL caps, in-flight job registry.
+- **Agent-side surfaces** (task 04): stdlib client, CLI and Hermes cover
+  every route (dockerctl/routes.py); CA fail-closed; Idempotency-Key replay
+  on the daemon; optional pydantic-ai `DockerCtl` capability mapping the
+  confirm gate onto deferred approvals; `skills/dockerctl/SKILL.md`.
+  RUNBOOK section K.
 - **Container lifecycle + self routes** (task 03): list/inspect, sandbox
   create (`dockerctl-sbx-*`), start/stop/restart, delete (confirm-gated for
   configured containers), compose-service recreate, `POST /v1/self/restart`
@@ -50,7 +55,8 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
                   test hooks - test fakes are injected from tests/)
     client/       standalone agent-side client + CLI (stdlib-only,
                   self-contained; safe to copy into an agent image)
-    hermes/       thin Hermes tool wrapper (health()/jobs(), no policy)
+    hermes/       thin Hermes tool wrapper (one function per route, no policy)
+    skills/       dockerctl/SKILL.md for pydantic-ai-harness Skills
     packaging/    systemd unit template + dockerctl-watchdog.sh
     config/       example configuration (dockerctl.example.ini)
     tests/        test tiers (all hermetic unless marked):
