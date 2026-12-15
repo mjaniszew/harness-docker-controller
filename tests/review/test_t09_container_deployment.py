@@ -186,3 +186,37 @@ def test_cli_options_before_double_dash_are_not_swallowed():
     assert a.argv == ["python3", "-m", "pytest", "-q"]
     b = cli._build_parser().parse_args(["exec", "sbx", "--", "ls", "-la"])
     assert b.argv == ["ls", "-la"]
+
+
+def _load_cli(name):
+    import importlib.util
+
+    from _rv_helpers import REPO_ROOT
+
+    spec = importlib.util.spec_from_loader(name, loader=None)
+    cli = importlib.util.module_from_spec(spec)
+    exec(compile((REPO_ROOT / "client" / "dockerctl").read_text(), "dockerctl", "exec"), cli.__dict__)
+    return cli
+
+
+@pytest.mark.parametrize("argv, key", [
+    # the natural agent placement (found in the live bob run): after the subcommand
+    (["sandbox-create", "python:3.13-slim", "--idempotency-key", "k1", "--name-suffix", "x"], "k1"),
+    (["exec", "sbx", "--idempotency-key", "k2", "--", "ls"], "k2"),
+    # the original global placement keeps working
+    (["--idempotency-key", "k3", "container-delete", "sbx"], "k3"),
+    (["container-delete", "sbx"], None),
+])
+def test_cli_idempotency_key_accepted_after_the_subcommand(argv, key):
+    a = _load_cli("cli3")._build_parser().parse_args(argv)
+    assert a.idempotency_key == key
+
+
+def test_cli_global_option_after_subcommand_does_not_clobber_global():
+    cli = _load_cli("cli4")
+    a = cli._build_parser().parse_args(["--idempotency-key", "g", "exec", "sbx", "--", "ls"])
+    assert a.idempotency_key == "g" and a.argv == ["ls"]
+    b = cli._build_parser().parse_args(["--timeout-s", "3", "health"])
+    assert b.timeout_s == 3.0
+    c = cli._build_parser().parse_args(["health", "--timeout-s", "4"])
+    assert c.timeout_s == 4.0
