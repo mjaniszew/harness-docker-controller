@@ -66,7 +66,10 @@ def test_blocker1_argv_non_up_unaffected():
     assert argv[-4:] == ["up", "-d", "--pull", "always"], argv
 
 
-def _make_api(tmp, executor=None, contract=False):
+from tests.fakes import RecordingSupervisorFactory as _RecordingSup  # noqa: E402
+
+
+def _make_api(tmp, executor=None, contract=False, sup=None):
     from dockerctl.api import Api
     from dockerctl.config import ArgvRules
     from dockerctl.jobs import JobRegistry
@@ -91,6 +94,7 @@ def _make_api(tmp, executor=None, contract=False):
         SimpleNamespace(check_target_operable=lambda n: (True, {"testnet"})),
         SimpleNamespace(log=lambda *a, **k: None),
         JobRegistry(),
+        supervisor_factory=sup if sup is not None else _RecordingSup(),
         limiter=None,
         executor=executor,
         contract=contract,
@@ -106,37 +110,24 @@ def _ctx(body, path="/v1/compose"):
 
 
 def test_blocker1_real_mode_recorded_argv_full_shape():
-    """RED (the exact review evidence, API-level with a REAL async job path
-    suppressed via contract=False): the recorded real-mode compose argv
-    (DOCKERCTL_COMPOSE_CALLS seam) must be the full row-7 shape
+    """The real-mode compose job argv must be the full row-7 shape
     `docker compose --project-directory <pinned> -f <pinned>/compose.yaml
-    up -d` \u2014 on HEAD it is `docker --project-directory <pinned> -f
-    <pinned>/compose.yaml up` (no compose, no -d)."""
+    up -d`. Task 08 (RV-19): asserted on the argv handed to an injected
+    recording supervisor (no real docker spawn; no env-var probe file)."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dctl-fix-b1-"))
     (tmp / "compose.yaml").write_text(
         "services:\n  agent:\n    image: bob-the-agent:1.0.3\n"
         "    networks: [testnet]\nnetworks:\n  testnet: {}\n"
     )
-    calls_file = tmp / "compose-exec-calls.jsonl"
-    calls_file.write_text("")
-    os.environ["DOCKERCTL_COMPOSE_STATE"] = str(tmp)
-    os.environ["DOCKERCTL_COMPOSE_CALLS"] = str(calls_file)
-    try:
-        api = _make_api(tmp, executor=None, contract=False)
-        resp = api.serve(_ctx({"action": "up"}), {}, "ident:b1")
-        assert resp.status == 202, (resp.status, resp.json)
-        recorded = [
-            json.loads(l) for l in calls_file.read_text().splitlines() if l.strip()
-        ]
-        assert recorded, "no compose argv recorded"
-        argv = recorded[-1]
-        expected = [
-            "docker", "compose",
-            "--project-directory", str(tmp),
-            "-f", str(tmp / "compose.yaml"),
-            "up", "-d",
-        ]
-        assert argv == expected, "recorded argv %r != row-7 shape %r" % (argv, expected)
-    finally:
-        os.environ.pop("DOCKERCTL_COMPOSE_STATE", None)
-        os.environ.pop("DOCKERCTL_COMPOSE_CALLS", None)
+    sup = _RecordingSup()
+    api = _make_api(tmp, executor=None, contract=False, sup=sup)
+    resp = api.serve(_ctx({"action": "up"}), {}, "ident:b1")
+    assert resp.status == 202, (resp.status, resp.json)
+    assert sup.calls, "no compose argv recorded"
+    expected = [
+        "docker", "compose",
+        "--project-directory", str(tmp),
+        "-f", str(tmp / "compose.yaml"),
+        "up", "-d",
+    ]
+    assert sup.calls[-1] == expected, "argv %r != row-7 shape %r" % (sup.calls[-1], expected)

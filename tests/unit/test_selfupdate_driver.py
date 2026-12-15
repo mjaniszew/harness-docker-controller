@@ -27,8 +27,6 @@ from dockerctl.selfupdate import (  # noqa: E402
     SelfUpdateError,
     SelfUpdateDriver,
     LAST_GOOD_TAG,
-    WATCHDOG,  # watchdog guard helper over inspect payloads
-    WATCHDOG_FAILED,
 )
 
 
@@ -166,64 +164,6 @@ def test_selfupdate_unhealthy_triggers_rollback(tmp_path):
     assert status3["rolled_back"] is False
 
 
-# ---- watchdog guard logic (rows 22-24) ----
-
-def test_watchdog_healthy_no_action():
-    """Row 22: a healthy container produces NO recreate (no mutating argv)."""
-    assert WATCHDOG.decide(
-        health_status="healthy", uptime_s=99999.0, consecutive_failures=0,
-        inflight=False, last_good_present=True,
-    ) is None
-
-
-def test_watchdog_sustained_failure_recreates():
-    """Row 23: recreate only after ~2 min sustained failure (>= threshold
-    fails) AND uptime > 120 s (start_period guard). A fresh container
-    (uptime < 120) NEVER triggers recreate regardless of failures."""
-    # short uptime: never act even with many failures
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=60.0, consecutive_failures=99,
-        inflight=False, last_good_present=True,
-    ) is None
-    # threshold not reached: no action
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=2,
-        inflight=False, last_good_present=True,
-    ) is None
-    # threshold reached + past start_period -> recreate-last-good
-    action = WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=4,
-        inflight=False, last_good_present=True,
-    )
-    assert action == WATCHDOG_FAILED
-
-
-def test_watchdog_honors_inflight_state():
-    """Row 24: skip while the state file marks an update in flight
-    (regardless of health state)."""
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=10,
-        inflight=True, last_good_present=True,
-    ) is None
-    assert WATCHDOG.decide(
-        health_status="healthy", uptime_s=99999.0, consecutive_failures=0,
-        inflight=True, last_good_present=True,
-    ) is None
-
-
-def test_watchdog_recreate_uses_last_good_pin():
-    """The recreate argv pins the compose project + last-good override file;
-    it never touches the docker daemon itself."""
-    from dockerctl.selfupdate import watchdog_recreate_argv
-
-    argv = watchdog_recreate_argv(
-        project_dir="/host/opt/data/projects/bob-the-agent",
-        override="/var/lib/dockerctl/watchdog-override.yaml",
-    )
-    joined = " ".join(argv)
-    assert "--no-deps" in joined
-    assert "-p" in joined or "--project-name" in joined
-    assert "watchdog-override.yaml" in joined
-    # NEVER a daemon-touching command
-    assert "systemctl" not in joined and "dockerd" not in joined
-    assert argv[0] != "restart"
+# Task 08 (RV-26): the Python watchdog decision model (WATCHDOG/_WatchdogLogic,
+# watchdog_recreate_argv) was removed - production never used it; the real
+# watchdog is packaging/dockerctl-watchdog.sh (tests/review/test_rv_11_*).

@@ -23,6 +23,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fakes import RecordingSupervisorFactory
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 
@@ -55,6 +57,7 @@ def _make_api(tmp, executor=None, contract=False, image_allow=("bob-the-agent",)
         SimpleNamespace(check_target_operable=lambda n: (True, {"testnet"})),
         SimpleNamespace(log=lambda *a, **k: None),
         JobRegistry(),
+        supervisor_factory=RecordingSupervisorFactory(),  # task 08: never spawn docker
         limiter=None,
         executor=executor,
         contract=contract,

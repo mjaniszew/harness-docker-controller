@@ -19,14 +19,6 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 
-@pytest.fixture()
-def wdc():
-    from tests.contract import contract_helpers
-
-    with contract_helpers.compose_daemon() as h:
-        yield h
-
-
 def test_watchdog_script_pinned_packaging():
     """The packaging trio exists and the script pins the SS8.7 invariants:
     non-blocking flock single-writer, start_period guard (120 s), in-flight
@@ -51,43 +43,8 @@ def test_watchdog_script_pinned_packaging():
     assert any("watchdog-override" in n for n in names), names
 
 
-def test_watchdog_healthy_no_action_contract(wdc):
-    """Row 22: healthy status -> decide()==None -> the script's inspect-only
-    path; zero mutation calls recorded through the FakeExecutor seam."""
-    from dockerctl.selfupdate import WATCHDOG
-
-    assert WATCHDOG.decide(
-        health_status="healthy", uptime_s=999999.0, consecutive_failures=0,
-        inflight=False, last_good_present=True,
-    ) is None
-
-
-def test_watchdog_sustained_failure_recreates_contract(wdc):
-    """Row 23: threshold + start_period guard (design SS8.7)."""
-    from dockerctl.selfupdate import WATCHDOG
-
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=90.0, consecutive_failures=5,
-        inflight=False, last_good_present=True,
-    ) is None, "fresh container (uptime < start_period) never recreated"
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=1,
-        inflight=False, last_good_present=True,
-    ) is None, "below the sustained-failure threshold: no recreate"
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=4,
-        inflight=False, last_good_present=True,
-    ) is not None, "sustained failure past start_period -> recreate"
-
-
-def test_watchdog_honors_inflight_state_contract(wdc):
-    """Row 24: skip while the state file marks update in-flight."""
-    from dockerctl.selfupdate import WATCHDOG
-
-    assert WATCHDOG.decide(
-        health_status="unhealthy", uptime_s=9999.0, consecutive_failures=10,
-        inflight=True, last_good_present=True,
-    ) is None
+# Task 08 (RV-26): the WATCHDOG.decide() model tests were removed with the
+# unused Python model; see tests/review/test_rv_11_* for the shell watchdog.
 
 
 def test_watchdog_statefile_skip_e2e(tmp_path):

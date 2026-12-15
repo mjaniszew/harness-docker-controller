@@ -120,7 +120,7 @@ def test_single_writer_flock_helper(tmp_path):
     """flock single-writer logic: acquire-or-SKIP without action (SS8.7,
     watchdog row 7). A second acquisition of a HELD lock must skip."""
     lock_path = str(tmp_path / "watchdog.lock")
-    from dockerctl.helper import try_lock
+    from dockerctl.gate import try_lock  # task 08: dockerctl/helper.py removed
 
     fh = try_lock(lock_path)
     assert fh is not None  # first writer holds it

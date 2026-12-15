@@ -196,11 +196,10 @@ def test_config_rejects_bad_regex(tmp_path, caplog):
         "[limits]\n"
     )
     p_outside = write_ini(tmp_path, "outside-operable.ini", outside_ini)
-    with caplog.at_level(logging.WARNING, logger="dockerctl"):
-        cfg_outside = load_config(p_outside)
-    assert cfg_outside.networks.operable == ["extra-net"]
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "operable" in r.getMessage().lower()]
-    assert warnings
+    # task 08 (RV-25, intentional change): operable outside accept_from is a
+    # boot error, no longer a warning
+    with pytest.raises(ConfigError):
+        load_config(p_outside)
 
 
 # ---- task 02: optional [run] section (limits for /v1/run containers) ----
