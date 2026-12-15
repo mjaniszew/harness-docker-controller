@@ -35,13 +35,24 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 ## Repo layout
 
     dockerctl/    host-side daemon + host tooling (daemon, executor, gate,
-                  selfupdate, watchdog logic; stdlib only)
+                  selfupdate, error vocabulary errors.py; stdlib only; no
+                  test hooks - test fakes are injected from tests/)
     client/       standalone agent-side client + CLI (stdlib-only,
                   self-contained; safe to copy into an agent image)
     hermes/       thin Hermes tool wrapper (health()/jobs(), no policy)
     packaging/    systemd unit template + dockerctl-watchdog.sh
     config/       example configuration (dockerctl.example.ini)
-    tests/        unit + contract battery
+    tests/        test tiers (all hermetic unless marked):
+                  unit/      in-process, no network, no docker
+                  contract/  real daemon over HTTPS via the test-only
+                             launcher contract_daemon.py + tests/fakes.py
+                  review/    RED tests per review finding (strict xfail
+                             until the owning task fixes it)
+                  e2e/       real Docker end-to-end (run_e2e.sh; not
+                             collected by pytest)
+                  integration/ host skeletons (skipped)
+                  conftest.py fails any real docker spawn unless the test
+                  is marked integration/e2e
     docs/         this documentation (RUNBOOK.md is the operator deliverable)
     examples/     safe CLI + python usage examples
 

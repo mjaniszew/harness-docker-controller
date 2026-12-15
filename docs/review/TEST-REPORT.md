@@ -190,3 +190,23 @@ Real Docker e2e (`tests/e2e/run_e2e.sh`):
 | 06d | n/a | PASS: a live run container gives `/v1/logs` 200 ("alive") and `/v1/exec cat /etc/hostname` exit 0; cancel gives `cancelled`, the output is captured, and the host confirms the container was removed |
 
 Scenarios 01–05 and 07–10 are unchanged and all pass. Cleanup removed every container, network, temp dir and image tag (`dctl-e2e-alpine:1`, `:exit3`, `:sleeper`).
+
+## 7. Task 08: test hygiene and production cleanup (2026-12-15)
+
+RED (`--runxfail`, before implementing): 4 failed.
+- RV-19: the shim logged 5 real `docker compose ... up -d` spawns.
+- RV-20 ×2: a deploy with an empty allowlist was accepted (202); `DOCKERCTL_COMPOSE_STATE` swapped the project dir.
+- RV-25: `[auth] unknown key: reload_s`.
+
+The xfail markers were then removed and DoD tests added, giving 17 failing tests in the RED commit.
+
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| `pytest tests`, **no docker binary** | **284 passed, 0 failed**, 3 skipped, 46 xfailed. The baseline had 5 failed (RV-19 fixed) |
+| `pytest tests` with a call-logging `docker` shim on PATH | 284 passed; shim log: **0 docker calls** |
+| `pytest tests -W error::PytestUnhandledThreadExceptionWarning` | 284 passed (no stray thread crashes) |
+
+Real Docker e2e: all 19 results PASS (01–10, 06a–d, HOST 06/06d/07, 08/08b/08c). The production daemon logs
+`test_seams: false`. Cleanup is clean.

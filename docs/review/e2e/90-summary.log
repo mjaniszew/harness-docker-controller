@@ -3,14 +3,14 @@ RESULT 02: PASS -- statuses=[401, 401, 401] code=unauthorized
 RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True
 RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; follow chunks=2 in 3.1s
-RESULT 06a: PASS -- run accepted status=202 body={'job_id': '94562a8411c64508b14aa739fa55dfc4', 'container_id': 'ed08f48c4f0e607e0bdb7b2340573eafe3f31afeecd11496281df620cb4887bb', 'container': 'dockerctl-run-94562a84', 'network': 'bob-harness-network'}
-RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 330}
-RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 317}
+RESULT 06a: PASS -- run accepted status=202 body={'job_id': 'b334fcbc82b04084ad4f8122aa8fb84c', 'container_id': '257896bca9476229d978ff4acda9fa8b6e3c8e163aefb64246f1e922d10971f2', 'container': 'dockerctl-run-b334fcbc', 'network': 'bob-harness-network'}
+RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 370}
+RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 323}
 RESULT 06d: PASS -- logs=200 alive=True; exec cat /etc/hostname ok=True; cancel=200 cancelled; captured stdout='alive'
-HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-94f557ae was removed
+HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-f619b5a9 was removed
 HOST RESULT 06: PASS -- container was started (events: create start die destroy )
-RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': 'c8d4aff800b74c019ab7197996035111'}
-HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T12:25:49.63144721Z -> 2026-12-15T12:26:22.097453419Z (same container id: yes)
+RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '6facd07a53d9493c8bdc14d867e1da87'}
+HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T14:51:16.307947463Z -> 2026-12-15T14:51:48.60814413Z (same container id: yes)
 RESULT 07b: PASS -- compose job state=exited exit=0
 RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(agent token)=403 approval_not_allowed; token after attempt=403
 RESULT 08b: PASS -- compose down (no approval) -> 403 confirm_required

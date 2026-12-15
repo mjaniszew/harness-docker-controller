@@ -113,3 +113,47 @@ Decisions:
 - Output is captured after exit (live streaming is task 06).
 - The label stays `dockerctl.job_id`, because the reconciler keys on it.
 - No `[run] max_ttl_s`: `[limits] run_ttl_cap_s` already is the cap.
+
+## Task 08: test hygiene and production-code cleanup (RV-19, RV-20, RV-25, RV-26), 2026-12-15
+
+Tests:
+- `tests/conftest.py`: autouse guard. Any real `docker` spawn fails unless the test is marked `integration`/`e2e`; the markers are registered.
+- `tests/fakes.py`: `RecordingSupervisorFactory`; `FakeNetRunner` + the create-record probe (moved); `ShimSupervisorFactory` (records the real exec/compose argv, runs the Python shim).
+- `tests/contract/contract_daemon.py`: the test-only launcher that injects the fakes into `Daemon(...)`.
+- Contract fixtures use the launcher and an explicit state-path setter (no parent `os.environ` mutation).
+- The M8, blocker1, M7 and M10 unit tests inject the recording supervisor (RV-19).
+
+Production code changed:
+- `dockerctl/dockerctl.py`
+  - `FakeNetRunner`, the sup probe and the contract cfg tweaks are removed.
+  - `Daemon(cfg, *, runner, supervisor_factory, listen_hosts, peer_override_header, sync_run_epilogue)`: test seams that default to production behaviour.
+  - `main()` refuses to boot (exit 2) when `DOCKERCTL_FAKE_*`/`COMPOSE_*`/`CONTRACT_*` env vars are set.
+  - The peer override is honoured only through an injected header name.
+  - Auth reload uses `[auth] reload_s`.
+- `dockerctl/api.py`
+  - The exec contract shim branch is removed.
+  - The target is validated once.
+  - Logs without an executor return `executor_unavailable`.
+- `dockerctl/api_compose_confirm.py`
+  - No `DOCKERCTL_COMPOSE_STATE`/`CALLS` and no hardcoded `bob-the-agent` allow.
+  - Compose is recorded via `executor.record_job`, with memory admission.
+- `dockerctl/executor.py`: `record_job`; removed `add_allow`, `exec_argv`, `ps_by_label`, `inspect` and the `contract` param/property.
+- `dockerctl/config.py`
+  - `[auth] reload_s`; `[limits] docker_runner_slice_s` and `watch_interval_s`.
+  - operable ⊄ accept_from is now a `ConfigError`.
+- `dockerctl/errors.py`: new `ERROR_CODES` (single vocabulary; RUNBOOK section O checked by a test).
+- Removed `dockerctl/helper.py` and the `selfupdate` `WATCHDOG` model.
+
+Intentionally changed tests:
+- `test_config_loader` (operable error)
+- `test_gate_store` (import)
+- `test_selfupdate_driver` / contract `test_watchdog` (model tests removed)
+- `test_api_memory_bounds` (shim through `tests.fakes`)
+- `test_epi_overwrite` (executor kwarg)
+- M7/M10 (image allow from cfg)
+- blocker1 (recorded supervisor argv instead of the env probe)
+- `test_rv_15` harness attributes
+
+Docs: RUNBOOK section O (error vocabulary, new keys, boot guard), OVERVIEW repo layout and test tiers, example ini keys.
+
+Decision: instead of the task's `--contract` flag plus loopback, production has **no** contract mode at all. Contract mode exists only in the test launcher.
