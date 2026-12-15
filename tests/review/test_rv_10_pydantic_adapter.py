@@ -111,3 +111,18 @@ def test_core_client_never_imports_pydantic_ai():
 
     for path in [REPO_ROOT / "client" / "dockerctl_client.py", *(REPO_ROOT / "dockerctl").glob("*.py")]:
         assert "pydantic_ai" not in path.read_text(), path
+
+
+def test_approval_mode_return_does_not_defer(tmp_path):
+    """For harnesses without deferred-approval support (bob's executor): a
+    gated call returns the host-approval instructions instead of raising."""
+    from client.pydantic_ai_dockerctl import DockerCtl
+
+    api, ex, eng = _full(tmp_path)
+    client = _inproc_client(api)
+    agent = Agent(_model_calling("remove_container", {"name": "bob-the-agent"}),
+                  capabilities=[DockerCtl(client, approval_mode="return")])
+    out = agent.run_sync("remove it").output
+    assert isinstance(out, str), out
+    assert "needs_host_approval" in out and "dockerctl-confirm approve int-" in out, out
+    assert ["rm", "-f", "bob-the-agent"] not in eng.calls
