@@ -7,7 +7,7 @@ hooks and shells out to the real `docker` CLI over the mounted engine socket.
 
 ## Run
 
-    bash tests/e2e/run_e2e.sh          # ~100 s; optional: E2E_PORT=18443
+    bash tests/e2e/run_e2e.sh          # ~150 s; optional: E2E_PORT=18443
 
 Results go to `docs/review/e2e/`. The script clears that directory's `*.log`
 files at the start of each run.
@@ -30,9 +30,10 @@ confirmation token, which is a one-time token.
 - `openssl` on the host. It needs `-addext` support, which OpenSSL 3.x has.
 - Network access to pull official images the host does not already have:
   `python:3.13-slim`, `docker:cli`, `alpine:latest`. Any image that this run
-  pulls is removed again at exit.
+  pulls is removed again at exit. Scenario 03b also needs PyPI access from
+  inside the harness container to install `pydantic-ai-slim==2.81.0`.
 - These names must not already exist on the host: containers `dctl-e2e-*`
-  and `dockerctl-sbx-e2e`, networks `bob-harness-network` and
+  (including `dctl-e2e-victim`) and `dockerctl-sbx-{e2e,py03,cli03,pai03b}`, networks `bob-harness-network` and
   `dctl-e2e-other`, and image tags `dctl-e2e-alpine:1` and
   `dctl-e2e-harness:{v1,v2,bad,last-good}`. The script refuses to start if any
   of them exist, and it never touches other containers.
@@ -66,6 +67,11 @@ confirmation token, which is a one-time token.
   `/run/secrets/dockerctl`, and `scenarios.py`.
 - **Target** `dctl-e2e-target`: an alpine container on `bob-harness-network`
   that prints `tick N` every second.
+- **Victim** `dctl-e2e-victim` (task 04): an alpine `sleep` container on
+  `bob-harness-network`. The e2e ini extends the `[containers]` regex to
+  `^dctl-e2e-(target|outsider|victim)$`, so removing it is confirm-gated.
+  Scenario 03b removes it through the pydantic-ai adapter after host approval;
+  nothing else uses it.
 - **Outsider** `dctl-e2e-outsider`: a container on `dctl-e2e-other`. It matches
   the `[containers]` regex but is not on an operable network. Scenarios 10, 17
   (idle holder) and 18b run from it.
@@ -76,7 +82,8 @@ confirmation token, which is a one-time token.
 |---|---|---|
 | 01 | `GET /health` with no token, `GET /v1/version` | 200, 200 |
 | 02 | a bad 64-hex token, no token, and a malformed token | 401 `unauthorized` |
-| 03 | the real `client/dockerctl` CLI (`health`, `jobs`) and `DockerCtlClient` | rc 0 / `ok=True` |
+| 03 | task 04: EVERY `DockerCtlClient` method and EVERY `client/dockerctl` subcommand (CLI via `DOCKERCTL_SECRETS_DIR`, so the CA comes from `<secrets_dir>/ca.crt`): `health`, `version`, `jobs`; `exec` (echo in the target) -> `exec-status` -> `exec-stream` -> `exec-cancel` (finished job); `run` `dctl-e2e-alpine:1`; `logs`; `compose logs`; `confirm-redeem` of an unknown intent; `containers`, `container`; `sandbox-create` (`dctl-e2e-alpine:sleeper`, suffix `py03` / `cli03`) -> `container-stop` -> `container-start` -> `container-restart` -> `container-delete`; `container-recreate` of the target; `self-update` with a non-allowlisted image; `self-restart` is NOT called (14 covers it): Python checks the method exists, CLI checks `self-restart --help`. Then: (a) two identical `POST /v1/exec` with one `Idempotency-Key`, and two identical `POST /v1/run` of the sleeper with one key; (b) the same key with a different argv; (c) `DockerCtlClient` with an `https` URL, an empty `secrets_dir`, no `ca_file` and `DEFAULT_SECRETS_CA_PATH` patched to a missing path (the real `/run/secrets/dockerctl/ca.crt` is mounted), with `urlopen` counted | every call 2xx (jobs exit 0, output present), except the expected 403 `confirm_expired` / 403 `not_compose_service` / 400 `image_not_allowed` (CLI rc 1). (a) same `job_id`, only the second response has `Idempotent-Replay: true`, `/v1/jobs` lists exactly one live run job for the replayed run (which is then cancelled); (b) 409 `idempotency_conflict`; (c) `no_ca`, 0 attempts, 0 `urlopen` calls. Host: the `py03`/`cli03` sandboxes and the replayed run container are gone. One `RESULT` line per check (`03`, `03-idem-*`) plus a per-method table in the log |
+| 03b | task 04: pydantic-ai adapter. The host runs `pip install pydantic-ai-slim==2.81.0` inside the throwaway harness container (never on the host). The harness runs `Agent(FunctionModel(...), output_type=[str, DeferredToolRequests], capabilities=[DockerCtl(DockerCtlClient(E2E_BASE_URL, secrets_dir=/run/secrets/dockerctl))])`: (i) `docker_health` + `list_containers`; (ii) phase 1: `create_sandbox` (suffix `pai03b`), then `remove_container(dctl-e2e-victim)`. The run ends with `DeferredToolRequests`, the intent id goes to the shared dir, the host approves it with `confirm_helper.py approve`, and then writes `<shared>/pai_approved`. Phase 2 resumes in the same process with `DeferredToolResults(approvals={id: True}, metadata=requests.metadata)`, and the model then calls `remove_container` on its own sandbox. Every tool call and return is logged, with tokens redacted | (i) both `ok`, victim listed; phase 1: approval request for the victim call with `{intent_id, op=containers.delete, approve_command}`, sandbox created, victim still running on the host; phase 2: victim `removed:true`, sandbox `removed:true` (owned, no approval). Host: `docker events` records exactly one `destroy` of the victim, and neither container is left |
 | 04 | exec `uname -a` and `echo hi` in the target, then poll status and read the stream | `exited`, exit 0, output present |
 | 05 | `/v1/logs` with `tail=5`; `since=3` (non-follow); then a streamed follow with `tail=2` (`follow_timeout_s=6`) that is read line by line with arrival times | 200 with tick lines; `since=3` returns 1-4 lines; the follow is `Transfer-Encoding: chunked`, delivers more than 2 distinct, ordered tick lines with no duplicates (lines keep coming after the 2-line window is full, spread over at least 2 s), and ends with `{"event":"end","reason":"timeout"}` (task 06) |
 | 06 | `/v1/run` of `dctl-e2e-alpine:1 echo run-marker-e2e`, `ttl_s=12`. `docker events` on the host records the container lifecycle | the container is started and its output is captured |
@@ -98,7 +105,7 @@ confirmation token, which is a one-time token.
 | 19 | boot reconcile across a daemon restart: the harness `POST /v1/run`s `dctl-e2e-alpine:sleeper` (`ttl_s=60`), the host runs `docker restart dctl-e2e-daemon`, and the harness polls `/health` again. The host reads the last `reconcile_completed` stdout event and `docker ps -a --filter name=dockerctl-run-`, then removes the run container with `docker rm -f` (runs have no DELETE route) | a second `daemon_started`; 200; `reconcile_completed` with `adopted>=1`; the run container still exists, so it was adopted rather than reaped (task 06) |
 
 dockerctl behaviour that departs from the expected result is recorded as a
-`BUG-CONFIRMED` result. The test does not "fix" it. The run order is 01-10,
+`BUG-CONFIRMED` result. The test does not "fix" it. The run order is 01, 02, 03, 03b, 04-10,
 11a/11b, 17, 18, 12-16, 19, then 08c. Scenario 19 restarts the daemon after
 the harness-recreating scenarios 14-16. Tokens, intents and the audit log
 live on the host bind mount, so they survive the restart. Scenario 08c runs last
@@ -112,15 +119,18 @@ An `EXIT` trap runs on success, on failure, and on Ctrl-C. It:
 
 - stops the background `docker events`
 - runs `compose down` for the e2e project
-- removes the daemon, harness, target and outsider containers, the
-  `dockerctl-sbx-e2e` sandbox and the `dctl-e2e-badsrc` helper, plus any
+- stops the background `docker events` watcher of scenario 03b
+- removes the daemon, harness, target, victim and outsider containers, the
+  `dockerctl-sbx-{e2e,py03,cli03,pai03b}` sandboxes and the `dctl-e2e-badsrc` helper, plus any
   container still attached to the two test networks (`/v1/run` leftovers)
 - removes both networks
-- removes the scenario-19 run container (by its recorded name), in case the
-  run stopped before step 19 removed it
+- removes the scenario-19 run container and the scenario-03 replayed run
+  container (by their recorded names), in case the run stopped before they
+  were removed
 - removes the `dctl-e2e-alpine:{1,exit3,sleeper}` tags, the
   `dctl-e2e-harness:{v1,v2,bad,last-good}` tags, and any image this run pulled
-- deletes the temp dir
+- deletes the temp dir. The pydantic-ai packages that 03b installs live only
+  inside the harness container, so they go when the container goes.
 
 It then writes `99-cleanup.log` as proof.
 

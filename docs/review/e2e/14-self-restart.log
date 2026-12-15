@@ -1,40 +1,40 @@
-# HOST: harness StartedAt BEFORE = 2026-12-15T16:55:01.542323634Z
-# scenario 14a run from container dctl-e2e-harness at 2026-12-15T16:55:20Z
+# HOST: harness StartedAt BEFORE = 2026-12-15T18:12:34.59712693Z
+# scenario 14a run from container dctl-e2e-harness at 2026-12-15T18:12:54Z
 
 ========================================================================
 == 14a POST /v1/self/restart (the daemon restarts THIS container ~1 s later)
-== at 2026-12-15T16:55:20Z
+== at 2026-12-15T18:12:54Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/self/restart
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "f3b5d4ec75cf408eb9826c263935df15",
+<   "job_id": "341cf4d354124a63b3cf8b7576d9f6dd",
 <   "container": "dctl-e2e-harness",
 <   "restarting": true
 < }
 
-RESULT 14a: PASS -- self/restart=202 {'job_id': 'f3b5d4ec75cf408eb9826c263935df15', 'container': 'dctl-e2e-harness', 'restarting': True}
-# HOST: harness StartedAt AFTER  = 2026-12-15T16:55:21.740239421Z running=true
-HOST RESULT 14: PASS -- harness StartedAt changed 2026-12-15T16:55:01.542323634Z -> 2026-12-15T16:55:21.740239421Z
-# scenario 14b run from container dctl-e2e-harness at 2026-12-15T16:55:22Z
+RESULT 14a: PASS -- self/restart=202 {'job_id': '341cf4d354124a63b3cf8b7576d9f6dd', 'container': 'dctl-e2e-harness', 'restarting': True}
+# HOST: harness StartedAt AFTER  = 2026-12-15T18:12:55.646004801Z running=true
+HOST RESULT 14: PASS -- harness StartedAt changed 2026-12-15T18:12:34.59712693Z -> 2026-12-15T18:12:55.646004801Z
+# scenario 14b run from container dctl-e2e-harness at 2026-12-15T18:12:56Z
 
 ========================================================================
 == 14b after self-restart (driver re-run in the restarted harness): /health + restart job
-== at 2026-12-15T16:55:23Z
+== at 2026-12-15T18:12:57Z
 ========================================================================
 -- /health polled 1 time(s), last status 200
--- final poll of job f3b5d4ec75cf408eb9826c263935df15:
-> GET https://172.21.0.1:18443/v1/exec/f3b5d4ec75cf408eb9826c263935df15
->   Authorization: Bearer b72777...(redacted, len=64)
+-- final poll of job 341cf4d354124a63b3cf8b7576d9f6dd:
+> GET https://172.21.0.1:18443/v1/exec/341cf4d354124a63b3cf8b7576d9f6dd
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "f3b5d4ec75cf408eb9826c263935df15",
+<   "job_id": "341cf4d354124a63b3cf8b7576d9f6dd",
 <   "kind": "self-restart",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:55:20.578474+00:00",
-<   "duration_ms": 287,
+<   "created_at": "2026-12-15T18:12:54.482470+00:00",
+<   "duration_ms": 280,
 <   "bytes_out": 65,
 <   "bytes_err": 0,
 <   "buffers_lost": false

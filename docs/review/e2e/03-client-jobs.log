@@ -1,20 +1,299 @@
-# scenario 03 run from container dctl-e2e-harness at 2026-12-15T16:54:27Z
+# scenario 03 run from container dctl-e2e-harness at 2026-12-15T18:11:17Z
 
 ========================================================================
-== 03 jobs/health via the REAL client CLI + Python client library
-== at 2026-12-15T16:54:27Z
+== 03 EVERY client method (python DockerCtlClient) + EVERY CLI subcommand + idempotency + CA fail-closed
+== at 2026-12-15T18:11:18Z
 ========================================================================
-$ DOCKERCTL_BASE_URL=https://172.21.0.1:18443 DOCKERCTL_CA_FILE=/run/secrets/dockerctl/ca.crt /usr/local/bin/python /opt/client/dockerctl health
-  rc=0
-  stdout: {"status": 200, "body": {"status": "ok"}}
-  stderr: 
-$ DOCKERCTL_BASE_URL=https://172.21.0.1:18443 DOCKERCTL_CA_FILE=/run/secrets/dockerctl/ca.crt /usr/local/bin/python /opt/client/dockerctl jobs
-  rc=0
-  stdout: {"status": 200, "body": {"jobs": []}}
-  stderr: 
+-- PYTHON CLIENT
+-- python: DockerCtlClient(https://172.21.0.1:18443, secrets_dir=/run/secrets/dockerctl) (CA from <secrets_dir>/ca.crt)
+   [py] health             ok   200 {'status': 'ok'}
+   [py] version            ok   200 {'version': '0.1.0', 'api': '1'}
+   [py] jobs               ok   200 jobs=0
+   [py] exec               ok   202 {'job_id': 'c7be253f8e9b4eb4843aeb1ab851e32d'}
+   [py] exec_status        ok   200 state=exited exit=0
+   [py] exec_stream        ok   200 2 events stdout='py03-exec'
+   [py] exec_cancel        ok   200 {'job_id': 'c7be253f8e9b4eb4843aeb1ab851e32d', 'state': 'exited'} (job already finished: state is kept)
+   [py] run                ok   202 dockerctl-run-4a37bc38 state=exited exit=0 stdout='py03-run'
+   [py] logs               ok   200 lines=['tick 0', 'tick 1', 'tick 2']
+   [py] compose(logs)      ok   202 {'job_id': 'b11d0c5d3606444198f1e61a31d738cb'} job state=exited exit=0
+   [py] confirm_redeem     ok   403 confirm_expired (unknown intent)
+   [py] containers         ok   200 names=['dctl-e2e-harness', 'dctl-e2e-victim', 'dctl-e2e-target']
+   [py] container          ok   200 name=dctl-e2e-target state=running owned=False
+   [py] sandbox_create     ok   201 {'container': 'dockerctl-sbx-py03', 'container_id': 'd99891b4638dcb62fb27581d598a3e1d9ce45d161ce3193b67dcaec24e186495', 'network': 'bob-harness-network'}
+   [py] container_stop     ok   202 job state=exited exit=0
+   [py] container_start    ok   202 job state=exited exit=0
+   [py] container_restart  ok   202 job state=exited exit=0
+   [py] container_delete   ok   200 {'container': 'dockerctl-sbx-py03', 'removed': True} (owned sandbox: no approval)
+   [py] container_recreate ok   403 not_compose_service (target is not a compose service)
+   [py] self_update        ok   400 image_not_allowed (non-allowlisted image; real updates are 15/16)
+   [py] self_restart       ok   method present, NOT called (scenario 14 restarts the harness)
 
-$ python: DockerCtlClient(BASE, ca_file=CA).health()/.jobs()  (token from /run/secrets/dockerctl/token)
-  health -> ClientResult(ok=True, degraded=False, status=200, error=None, attempts=1) body={"status": "ok"}
-  jobs   -> ClientResult(ok=True, degraded=False, status=200, error=None, attempts=1) body={"jobs": []}
+-- CLI (client/dockerctl, DOCKERCTL_SECRETS_DIR=/run/secrets/dockerctl)
+$ dockerctl health
+  rc=0 {"status": 200, "body": {"status": "ok"}}
+   [cli] health             ok   rc=0 status=200
+$ dockerctl version
+  rc=0 {"status": 200, "body": {"version": "0.1.0", "api": "1"}}
+   [cli] version            ok   rc=0 status=200
+$ dockerctl jobs
+  rc=0 {"status": 200, "body": {"jobs": []}}
+   [cli] jobs               ok   rc=0 status=200
+$ dockerctl exec --timeout-s 20 dctl-e2e-target -- echo cli03-exec
+  rc=0 {"status": 202, "body": {"job_id": "fa366efec0f646ab970d6d558e2953d8"}}
+   [cli] exec               ok   rc=0 job=fa366efec0f646ab970d6d558e2953d8
+$ dockerctl exec-status fa366efec0f646ab970d6d558e2953d8
+  rc=0 {"status": 200, "body": {"job_id": "fa366efec0f646ab970d6d558e2953d8", "kind": "exec", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:32.299256+00:00", "duration_ms": 123, "bytes_out": 11, "bytes_err": 0, "buffers_lost": false}}
+   [cli] exec-status        ok   rc=0 state=exited exit=0
+$ dockerctl exec-stream fa366efec0f646ab970d6d558e2953d8
+  rc=0 {"status": 200, "body": [{"seq": 1, "byte_offset": 0, "stream": "stdout", "data": "cli03-exec\n"}, {"exit_code": 0, "duration_ms": 123}]}
+   [cli] exec-stream        ok   rc=0 stdout='cli03-exec'
+$ dockerctl exec-cancel fa366efec0f646ab970d6d558e2953d8
+  rc=0 {"status": 200, "body": {"job_id": "fa366efec0f646ab970d6d558e2953d8", "state": "exited"}}
+   [cli] exec-cancel        ok   rc=0 {'job_id': 'fa366efec0f646ab970d6d558e2953d8', 'state': 'exited'}
+$ dockerctl run --ttl-s 20 dctl-e2e-alpine:1 -- echo cli03-run
+  rc=0 {"status": 202, "body": {"job_id": "a0be4781eb99409d80a040ce1789aaad", "container_id": "7f3fdefc1753d2c74617fcf7aeefbba2aacc8f35891bac5a5497d76e886d1ea7", "container": "dockerctl-run-a0be4781", "network": "bob-harness-network"}}
+$ dockerctl exec-status a0be4781eb99409d80a040ce1789aaad
+  rc=0 {"status": 200, "body": {"job_id": "a0be4781eb99409d80a040ce1789aaad", "kind": "run", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:33.060557+00:00", "duration_ms": 415, "bytes_out": 10, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-stream a0be4781eb99409d80a040ce1789aaad
+  rc=0 {"status": 200, "body": [{"seq": 1, "byte_offset": 0, "stream": "stdout", "data": "cli03-run\n"}, {"exit_code": 0, "duration_ms": 415}]}
+   [cli] run                ok   rc=0 dockerctl-run-a0be4781 state=exited exit=0 stdout='cli03-run'
+$ dockerctl logs --tail 3 dctl-e2e-target
+  rc=0 {"status": 200, "body": {"container": "dctl-e2e-target", "lines": ["tick 16", "tick 17", "tick 18"], "truncated": false}}
+   [cli] logs               ok   rc=0 lines=['tick 16', 'tick 17', 'tick 18']
+$ dockerctl compose logs
+  rc=0 {"status": 202, "body": {"job_id": "c87e1f541b724b35ba7c2501abf4b8e4"}}
+$ dockerctl exec-status c87e1f541b724b35ba7c2501abf4b8e4
+  rc=0 {"status": 200, "body": {"job_id": "c87e1f541b724b35ba7c2501abf4b8e4", "kind": "compose", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:34.228329+00:00", "duration_ms": 170, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+   [cli] compose logs       ok   rc=0 {'job_id': 'c87e1f541b724b35ba7c2501abf4b8e4'} job state=exited exit=0
+$ dockerctl confirm-redeem int-e2e03-cli-unknown
+  rc=1 {"status": 403, "error": {"code": "confirm_expired", "message": "unknown intent", "fields": {}}, "guidance": "HTTP 403 surfaced immediately (only a source_network_denied cache refresh after a recreate is absorbed once): inspect the error body code and fix authorization or network policy before retrying.", "degraded": false}
+   [cli] confirm-redeem     ok   rc=1 403 confirm_expired
+$ dockerctl containers
+  rc=0 {"status": 200, "body": {"containers": [{"name": "dctl-e2e-harness", "id": "8e262880581b", "image": "dctl-e2e-harness:v1", "state": "running", "owned": false, "network": "bob-harness-network"}, {"name": "dctl-e2e-victim", "id": "661877f17b83", "image": "alpine:latest", "state": "running", "owned": false, "network": "bob-harness-network"}, {"name": "dctl-e2e-target", "id": "4341de31ff2c", "image": "alpine:latest", "state": "running", "owned": false, "network": "bob-harness-network"}]}}
+   [cli] containers         ok   rc=0 names=['dctl-e2e-harness', 'dctl-e2e-victim', 'dctl-e2e-target']
+$ dockerctl container dctl-e2e-target
+  rc=0 {"status": 200, "body": {"name": "dctl-e2e-target", "id": "4341de31ff2ca0ee5add397738ff3c478ccd78e6039680c7b8996179dcfc8af6", "image": "alpine:latest", "state": "running", "health": null, "networks": ["bob-harness-network"], "owned": false, "compose_project": null, "compose_service": null}}
+   [cli] container          ok   rc=0 state=running
+$ dockerctl sandbox-create --argv ["echo","x"] --name-suffix cli03 dctl-e2e-alpine:sleeper
+  rc=0 {"status": 201, "body": {"container": "dockerctl-sbx-cli03", "container_id": "b36139cd4c9820af6775a3b71bc4079024c95bee9b68107232c99d7195a774d2", "network": "bob-harness-network"}}
+   [cli] sandbox-create     ok   rc=0 {'container': 'dockerctl-sbx-cli03', 'container_id': 'b36139cd4c9820af6775a3b71bc4079024c95bee9b68107232c99d7195a774d2', 'network': 'bob-harness-network'}
+$ dockerctl container-stop dockerctl-sbx-cli03
+  rc=0 {"status": 202, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "container": "dockerctl-sbx-cli03", "action": "stop"}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status efc434d93d7c43e09930b65766c36130
+  rc=0 {"status": 200, "body": {"job_id": "efc434d93d7c43e09930b65766c36130", "kind": "container-stop", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:35.700821+00:00", "duration_ms": 10194, "bytes_out": 20, "bytes_err": 0, "buffers_lost": false}}
+   [cli] container-stop     ok   rc=0 job state=exited exit=0
+$ dockerctl container-start dockerctl-sbx-cli03
+  rc=0 {"status": 202, "body": {"job_id": "3ce976a4296d44aba89a65e401c94389", "container": "dockerctl-sbx-cli03", "action": "start"}}
+$ dockerctl exec-status 3ce976a4296d44aba89a65e401c94389
+  rc=0 {"status": 200, "body": {"job_id": "3ce976a4296d44aba89a65e401c94389", "kind": "container-start", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:46.416286+00:00", "duration_ms": 120, "bytes_out": 20, "bytes_err": 0, "buffers_lost": false}}
+   [cli] container-start    ok   rc=0 job state=exited exit=0
+$ dockerctl container-restart dockerctl-sbx-cli03
+  rc=0 {"status": 202, "body": {"job_id": "155eb3b09ec643f3ba7c6e7e76fa4161", "container": "dockerctl-sbx-cli03", "action": "restart"}}
+$ dockerctl exec-status 155eb3b09ec643f3ba7c6e7e76fa4161
+  rc=0 {"status": 200, "body": {"job_id": "155eb3b09ec643f3ba7c6e7e76fa4161", "kind": "container-restart", "state": "running", "exit_code": null, "created_at": "2026-12-15T18:11:46.910756+00:00", "duration_ms": null, "bytes_out": 0, "bytes_err": 0, "buffers_lost": false}}
+$ dockerctl exec-status 155eb3b09ec643f3ba7c6e7e76fa4161
+  rc=0 {"status": 200, "body": {"job_id": "155eb3b09ec643f3ba7c6e7e76fa4161", "kind": "container-restart", "state": "exited", "exit_code": 0, "created_at": "2026-12-15T18:11:46.910756+00:00", "duration_ms": 1259, "bytes_out": 20, "bytes_err": 0, "buffers_lost": false}}
+   [cli] container-restart  ok   rc=0 job state=exited exit=0
+$ dockerctl container-delete dockerctl-sbx-cli03
+  rc=0 {"status": 200, "body": {"container": "dockerctl-sbx-cli03", "removed": true}}
+   [cli] container-delete   ok   rc=0 {'container': 'dockerctl-sbx-cli03', 'removed': True}
+$ dockerctl container-recreate dctl-e2e-target
+  rc=1 {"status": 403, "error": {"code": "not_compose_service", "message": "dctl-e2e-target is not a service of the pinned compose project", "fields": {}}, "guidance": "HTTP 403 surfaced immediately (only a source_network_denied cache refresh after a recreate is absorbed once): inspect the error body code and fix authorization or network policy before retrying.", "degraded": false}
+   [cli] container-recreate ok   rc=1 403 not_compose_service
+$ dockerctl self-update evil.example/not-allowed:1
+  rc=1 {"status": 400, "error": {"code": "image_not_allowed", "message": "image repo 'evil.example/not-allowed' is not allowlisted", "fields": {}}, "guidance": "The daemon answered HTTP 400; this status class is not retried by the client. Inspect the error body for the failure code and the structured guidance before retrying.", "degraded": false}
+   [cli] self-update        ok   rc=1 400 image_not_allowed
+$ dockerctl self-restart --help
+  rc=0 usage: dockerctl self-restart [-h] |  | options: |   -h, --help  show this help message and exit
+   [cli] self-restart       ok   --help rc=0 (NOT called; scenario 14 covers it)
 
-RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200
+-- (a) two identical POST /v1/exec with Idempotency-Key e2e03-idem-35d2837a64a1
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Idempotency-Key: e2e03-idem-35d2837a64a1
+>   body: {"container": "dctl-e2e-target", "argv": ["echo", "idem03"], "timeout_s": 20}
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "3c747cdb8ad94589a8d59f50f36c3632"
+< }
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Idempotency-Key: e2e03-idem-35d2837a64a1
+>   body: {"container": "dctl-e2e-target", "argv": ["echo", "idem03"], "timeout_s": 20}
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "3c747cdb8ad94589a8d59f50f36c3632"
+< }
+> GET https://172.21.0.1:18443/v1/jobs
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "jobs": [
+<     {
+<       "job_id": "3c747cdb8ad94589a8d59f50f36c3632",
+<       "kind": "exec",
+<       "state": "running",
+<       "target": "dctl-e2e-target",
+<       "started_at": "2026-12-15T18:11:49.298321+00:00"
+<     }
+<   ]
+< }
+-- final poll of job 3c747cdb8ad94589a8d59f50f36c3632:
+> GET https://172.21.0.1:18443/v1/exec/3c747cdb8ad94589a8d59f50f36c3632
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "3c747cdb8ad94589a8d59f50f36c3632",
+<   "kind": "exec",
+<   "state": "exited",
+<   "exit_code": 0,
+<   "created_at": "2026-12-15T18:11:49.298321+00:00",
+<   "duration_ms": 121,
+<   "bytes_out": 7,
+<   "bytes_err": 0,
+<   "buffers_lost": false
+< }
+-- (a') two identical POST /v1/run (sleeper, alive ~30 s) with one key: /v1/jobs must list ONE run job
+> POST https://172.21.0.1:18443/v1/run
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Idempotency-Key: e2e03-idem-run-aaba70337f68
+>   body: {"image": "dctl-e2e-alpine:sleeper", "argv": ["echo", "x"], "ttl_s": 40}
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "20912bbac61c4f2fa6aa14355cce50af",
+<   "container_id": "bffd287a0e720da01258f4ef03ea3977d7c31e46decccac6f1e145b3416ad246",
+<   "container": "dockerctl-run-20912bba",
+<   "network": "bob-harness-network"
+< }
+> POST https://172.21.0.1:18443/v1/run
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Idempotency-Key: e2e03-idem-run-aaba70337f68
+>   body: {"image": "dctl-e2e-alpine:sleeper", "argv": ["echo", "x"], "ttl_s": 40}
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "20912bbac61c4f2fa6aa14355cce50af",
+<   "container_id": "bffd287a0e720da01258f4ef03ea3977d7c31e46decccac6f1e145b3416ad246",
+<   "container": "dockerctl-run-20912bba",
+<   "network": "bob-harness-network"
+< }
+> GET https://172.21.0.1:18443/v1/jobs
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "jobs": [
+<     {
+<       "job_id": "20912bbac61c4f2fa6aa14355cce50af",
+<       "kind": "run",
+<       "state": "running",
+<       "target": "dctl-e2e-alpine:sleeper",
+<       "started_at": "2026-12-15T18:11:49.428661+00:00"
+<     }
+<   ]
+< }
+-- cancel the replayed run job (removes its container):
+> DELETE https://172.21.0.1:18443/v1/exec/20912bbac61c4f2fa6aa14355cce50af
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "20912bbac61c4f2fa6aa14355cce50af",
+<   "state": "cancelled"
+< }
+-- (b) same key e2e03-idem-35d2837a64a1, different argv -> 409 idempotency_conflict
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   Idempotency-Key: e2e03-idem-35d2837a64a1
+>   body: {"container": "dctl-e2e-target", "argv": ["echo", "idem03-other"], "timeout_s": 20}
+< 409  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "idempotency_conflict",
+<     "message": "Idempotency-Key already used for a different or in-flight request",
+<     "fields": {
+<       "reason": "different_request"
+<     }
+<   }
+< }
+-- (c) https base URL, no CA anywhere (empty secrets_dir, ca_file unset, DEFAULT_SECRETS_CA_PATH patched missing)
+   health -> ClientResult(ok=False, degraded=False, status=None, error={'code': 'no_ca', 'message': 'no CA bundle: pass ca_file, or provide <secrets_dir>/ca.crt or /tmp/tmpjizeo_b9/missing-ca.crt'}, attempts=0) error={'code': 'no_ca', 'message': 'no CA bundle: pass ca_file, or provide <secrets_dir>/ca.crt or /tmp/tmpjizeo_b9/missing-ca.crt'}
+   exec   -> ClientResult(ok=False, degraded=False, status=None, error={'code': 'no_ca', 'message': 'no CA bundle: pass ca_file, or provide <secrets_dir>/ca.crt or /tmp/tmpjizeo_b9/missing-ca.crt'}, attempts=0) error={'code': 'no_ca', 'message': 'no CA bundle: pass ca_file, or provide <secrets_dir>/ca.crt or /tmp/tmpjizeo_b9/missing-ca.crt'}
+
+-- per-method status (42 calls):
+   py   health               PASS
+   py   version              PASS
+   py   jobs                 PASS
+   py   exec                 PASS
+   py   exec_status          PASS
+   py   exec_stream          PASS
+   py   exec_cancel          PASS
+   py   run                  PASS
+   py   logs                 PASS
+   py   compose(logs)        PASS
+   py   confirm_redeem       PASS
+   py   containers           PASS
+   py   container            PASS
+   py   sandbox_create       PASS
+   py   container_stop       PASS
+   py   container_start      PASS
+   py   container_restart    PASS
+   py   container_delete     PASS
+   py   container_recreate   PASS
+   py   self_update          PASS
+   py   self_restart         PASS
+   cli  health               PASS
+   cli  version              PASS
+   cli  jobs                 PASS
+   cli  exec                 PASS
+   cli  exec-status          PASS
+   cli  exec-stream          PASS
+   cli  exec-cancel          PASS
+   cli  run                  PASS
+   cli  logs                 PASS
+   cli  compose logs         PASS
+   cli  confirm-redeem       PASS
+   cli  containers           PASS
+   cli  container            PASS
+   cli  sandbox-create       PASS
+   cli  container-stop       PASS
+   cli  container-start      PASS
+   cli  container-restart    PASS
+   cli  container-delete     PASS
+   cli  container-recreate   PASS
+   cli  self-update          PASS
+   cli  self-restart         PASS
+   idem a_exec               PASS  exec x2 -> 202/202 job_id 3c747cdb8ad94589a8d59f50f36c3632==3c747cdb8ad94589a8d59f50f36c3632 replay-header first=None second=true; /v1/jobs rows for it=1
+
+RESULT 03-idem-a_exec: PASS -- exec x2 -> 202/202 job_id 3c747cdb8ad94589a8d59f50f36c3632==3c747cdb8ad94589a8d59f50f36c3632 replay-header first=None second=true; /v1/jobs rows for it=1
+   idem a_run                PASS  run x2 -> 202/202 job_id 20912bbac61c4f2fa6aa14355cce50af==20912bbac61c4f2fa6aa14355cce50af container=dockerctl-run-20912bba replay-header=None/true; live run jobs=1 (this one=1)
+
+RESULT 03-idem-a_run: PASS -- run x2 -> 202/202 job_id 20912bbac61c4f2fa6aa14355cce50af==20912bbac61c4f2fa6aa14355cce50af container=dockerctl-run-20912bba replay-header=None/true; live run jobs=1 (this one=1)
+   idem b_conflict           PASS  same key, other argv -> 409 idempotency_conflict reason={'reason': 'different_request'}
+
+RESULT 03-idem-b_conflict: PASS -- same key, other argv -> 409 idempotency_conflict reason={'reason': 'different_request'}
+   idem c_no_ca              PASS  health/exec -> no_ca/no_ca attempts=0/0 urlopen calls=0
+
+RESULT 03-idem-c_no_ca: PASS -- health/exec -> no_ca/no_ca attempts=0/0 urlopen calls=0
+
+RESULT 03: PASS -- 21 python methods + 21 CLI subcommands exercised, failures=none
+
+# HOST EVIDENCE after 03: sandboxes py03/cli03 and the replayed run container must be gone
+$ docker ps -a --filter name=dockerctl-sbx- --filter name=dockerctl-run-
+NAMES     STATUS
+HOST RESULT 03: PASS -- py03/cli03 sandboxes deleted; replayed run job 20912bbac61c4f2fa6aa14355cce50af has no container left (cancelled)

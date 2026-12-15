@@ -1,5 +1,5 @@
-# cleanup verification at 2026-12-15T16:55:54Z (script rc=0)
-# images pulled by this run (removed):  docker:cli
+# cleanup verification at 2026-12-15T18:13:28Z (script rc=0)
+# images pulled by this run (removed):  python:3.13-slim docker:cli
 # tags created by this run (removed): dctl-e2e-alpine:1 dctl-e2e-alpine:exit3 dctl-e2e-alpine:sleeper dctl-e2e-harness:v1 dctl-e2e-harness:v2 dctl-e2e-harness:bad dctl-e2e-harness:last-good
 
 $ docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run- --filter name=dockerctl-sbx-
@@ -15,5 +15,5 @@ IMAGE   ID             DISK USAGE   CONTENT SIZE   EXTRA
 $ docker volume ls --filter name=dctl-e2e
 DRIVER    VOLUME NAME
 
-$ ls -d /private/tmp/dctl-e2e.32FeJB
-ls: /private/tmp/dctl-e2e.32FeJB: No such file or directory
+$ ls -d /private/tmp/dctl-e2e.vtuzRu
+ls: /private/tmp/dctl-e2e.vtuzRu: No such file or directory

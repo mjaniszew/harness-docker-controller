@@ -1,11 +1,11 @@
-# scenario 08 run from container dctl-e2e-harness at 2026-12-15T16:55:04Z
+# scenario 08 run from container dctl-e2e-harness at 2026-12-15T18:12:37Z
 
 ========================================================================
 == 08 confirm gate: compose down -> confirm_required -> agent tries to self-approve (must be refused)
-== at 2026-12-15T16:55:05Z
+== at 2026-12-15T18:12:38Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/compose
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   body: {"action": "down"}
 < 403  (Content-Type: application/json)
 < {
@@ -13,15 +13,15 @@
 <     "code": "confirm_required",
 <     "message": "compose down requires host-side approval",
 <     "fields": {
-<       "intent_id": "int-5a96a8969e1241fdcb08c757"
+<       "intent_id": "int-6e71b8ec35e7bdf5030e7215"
 <     }
 <   }
 < }
--- intent_id = 'int-5a96a8969e1241fdcb08c757'
+-- intent_id = 'int-6e71b8ec35e7bdf5030e7215'
 -- (control) request a token BEFORE approval:
 > POST https://172.21.0.1:18443/v1/confirm
->   Authorization: Bearer b72777...(redacted, len=64)
->   body: {"intent_id": "int-5a96a8969e1241fdcb08c757"}
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   body: {"intent_id": "int-6e71b8ec35e7bdf5030e7215"}
 < 403  (Content-Type: application/json)
 < {
 <   "error": {
@@ -32,8 +32,8 @@
 < }
 -- self-approval attempt using the agent bearer token (task 01: must be 403):
 > POST https://172.21.0.1:18443/v1/confirm
->   Authorization: Bearer b72777...(redacted, len=64)
->   body: {"approve": "int-5a96a8969e1241fdcb08c757"}
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   body: {"approve": "int-6e71b8ec35e7bdf5030e7215"}
 < 403  (Content-Type: application/json)
 < {
 <   "error": {
@@ -44,8 +44,8 @@
 < }
 -- token issuance after the refused self-approval (must still be 403):
 > POST https://172.21.0.1:18443/v1/confirm
->   Authorization: Bearer b72777...(redacted, len=64)
->   body: {"intent_id": "int-5a96a8969e1241fdcb08c757"}
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   body: {"intent_id": "int-6e71b8ec35e7bdf5030e7215"}
 < 403  (Content-Type: application/json)
 < {
 <   "error": {
@@ -56,14 +56,14 @@
 < }
 
 RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(agent token)=403 approval_not_allowed; token after attempt=403
-# scenario 08b run from container dctl-e2e-harness at 2026-12-15T16:55:05Z
+# scenario 08b run from container dctl-e2e-harness at 2026-12-15T18:12:38Z
 
 ========================================================================
 == 08b compose down without host approval stays gated
-== at 2026-12-15T16:55:05Z
+== at 2026-12-15T18:12:38Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/compose
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   body: {"action": "down"}
 < 403  (Content-Type: application/json)
 < {
@@ -71,7 +71,7 @@ RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(ag
 <     "code": "confirm_required",
 <     "message": "compose down requires host-side approval",
 <     "fields": {
-<       "intent_id": "int-4fb9c95702e86ee70b6ca8c0"
+<       "intent_id": "int-1ad3c74d6c35e733086368ff"
 <     }
 <   }
 < }
@@ -79,25 +79,25 @@ RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(ag
 RESULT 08b: PASS -- compose down (no approval) -> 403 confirm_required
 
 # HOST: operator reviews + approves via dockerctl-confirm (no network call)
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list --state-dir /private/tmp/dctl-e2e.32FeJB/state
-int-5a96a8969e1241fdcb08c757  pending_approval compose.down     expires=2026-12-15T17:05:05Z owner=config:ab18487b00629612c993dfd5949a82aee74810eca6a6fabd8a262d87d835dd7d payload={"action": "down", "model_digest": "f611ded1093ce6e4110f69e00862b4a5f4d0fb294cdabdbf9311ed516b8b4ab7", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-4fb9c95702e86ee70b6ca8c0  pending_approval compose.down     expires=2026-12-15T17:05:05Z owner=config:ab18487b00629612c993dfd5949a82aee74810eca6a6fabd8a262d87d835dd7d payload={"action": "down", "model_digest": "f611ded1093ce6e4110f69e00862b4a5f4d0fb294cdabdbf9311ed516b8b4ab7", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-ba14ef0abd4e4cffbced61be  pending_approval compose.up       expires=2026-12-15T17:05:06Z owner=config:ab18487b00629612c993dfd5949a82aee74810eca6a6fabd8a262d87d835dd7d payload={"action": "up", "model_digest": "f611ded1093ce6e4110f69e00862b4a5f4d0fb294cdabdbf9311ed516b8b4ab7", "services": {"harness": "dctl-e2e-harness:v1"}}
-int-732ea179bccee1ae971912b6  pending_approval containers.delete expires=2026-12-15T17:05:19Z owner=config:ab18487b00629612c993dfd5949a82aee74810eca6a6fabd8a262d87d835dd7d payload={"container": "dctl-e2e-target"}
-$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve int-5a96a8969e1241fdcb08c757 --state-dir /private/tmp/dctl-e2e.32FeJB/state
-approved int-5a96a8969e1241fdcb08c757
+$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list --state-dir /private/tmp/dctl-e2e.vtuzRu/state
+int-6e71b8ec35e7bdf5030e7215  pending_approval compose.down     expires=2026-12-15T18:22:38Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "down", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-1ad3c74d6c35e733086368ff  pending_approval compose.down     expires=2026-12-15T18:22:38Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "down", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-92c7585fe598f3ac2e6c53e2  pending_approval compose.up       expires=2026-12-15T18:22:40Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"action": "up", "model_digest": "4615a7d71391edc995ee701fd221dfe40bbb303137d8266bdd480f83abf820bd", "services": {"harness": "dctl-e2e-harness:v1"}}
+int-e509a7ddc189ab28e907f4aa  pending_approval containers.delete expires=2026-12-15T18:22:53Z owner=config:4ce8031f463cecb6e341bfd94254cdb0533a2376af34f66c0249ae3b83cebca9 payload={"container": "dctl-e2e-target"}
+$ docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve int-6e71b8ec35e7bdf5030e7215 --state-dir /private/tmp/dctl-e2e.vtuzRu/state
+approved int-6e71b8ec35e7bdf5030e7215
 # exit=0
-# scenario 08c run from container dctl-e2e-harness at 2026-12-15T16:55:52Z
+# scenario 08c run from container dctl-e2e-harness at 2026-12-15T18:13:25Z
 
 ========================================================================
 == 08c after HOST-side approval (dockerctl-confirm via docker exec): redeem token -> compose down (last step)
-== at 2026-12-15T16:55:52Z
+== at 2026-12-15T18:13:25Z
 ========================================================================
-> POST https://172.21.0.1:18443/v1/confirm {"intent_id": 'int-5a96a8969e1241fdcb08c757'}
-< 201 confirmation_token=cBUrGt...(redacted, len=43)
+> POST https://172.21.0.1:18443/v1/confirm {"intent_id": 'int-6e71b8ec35e7bdf5030e7215'}
+< 201 confirmation_token=i1IByj...(redacted, len=43)
 > POST https://172.21.0.1:18443/v1/confirm
->   Authorization: Bearer b72777...(redacted, len=64)
->   body: {"intent_id": "int-5a96a8969e1241fdcb08c757"}
+>   Authorization: Bearer d9f40a...(redacted, len=64)
+>   body: {"intent_id": "int-6e71b8ec35e7bdf5030e7215"}
 < 403  (Content-Type: application/json)
 < {
 <   "error": {
@@ -108,10 +108,10 @@ approved int-5a96a8969e1241fdcb08c757
 < }
 -- second token for the same approval (must be 403): 403
 > POST https://172.21.0.1:18443/v1/compose
->   body: {"action": "down", "confirmation_token": "cBUrGt...(redacted, len=43)"}
+>   body: {"action": "down", "confirmation_token": "i1IByj...(redacted, len=43)"}
 < 202
 < {
-<   "job_id": "191fc9792e934641ba6ff852806ec211"
+<   "job_id": "ea3efa594f3b48d9be7efc662d245b97"
 < }
 
 RESULT 08c: PASS -- token after host approval=201; reissue=403; compose down with token=202

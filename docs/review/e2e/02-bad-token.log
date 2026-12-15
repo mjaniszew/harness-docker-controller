@@ -1,11 +1,11 @@
-# scenario 02 run from container dctl-e2e-harness at 2026-12-15T16:54:27Z
+# scenario 02 run from container dctl-e2e-harness at 2026-12-15T18:11:17Z
 
 ========================================================================
 == 02 bad token / missing token -> 401
-== at 2026-12-15T16:54:27Z
+== at 2026-12-15T18:11:17Z
 ========================================================================
 > GET https://172.21.0.1:18443/v1/version
->   Authorization: Bearer 272c68...(redacted, len=64)
+>   Authorization: Bearer 2971e0...(redacted, len=64)
 < 401  (Content-Type: application/json)
 < {
 <   "error": {

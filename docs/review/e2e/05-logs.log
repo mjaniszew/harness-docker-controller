@@ -1,48 +1,48 @@
-# scenario 05 run from container dctl-e2e-harness at 2026-12-15T16:54:28Z
+# scenario 05 run from container dctl-e2e-harness at 2026-12-15T18:12:01Z
 
 ========================================================================
 == 05 logs tail + since + streamed follow (follow_timeout_s from ini) for dctl-e2e-target
-== at 2026-12-15T16:54:29Z
+== at 2026-12-15T18:12:01Z
 ========================================================================
 > GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-target&tail=5
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "container": "dctl-e2e-target",
 <   "lines": [
-<     "tick 0",
-<     "tick 1",
-<     "tick 2",
-<     "tick 3"
+<     "tick 41",
+<     "tick 42",
+<     "tick 43",
+<     "tick 44",
+<     "tick 45"
 <   ],
 <   "truncated": false
 < }
 -- since=3 (non-follow, tail=50): only the last ~3 s of tick lines
 > GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-target&tail=50&since=3
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "container": "dctl-e2e-target",
 <   "lines": [
-<     "tick 1",
-<     "tick 2",
-<     "tick 3"
+<     "tick 44",
+<     "tick 45",
+<     "tick 46"
 <   ],
 <   "truncated": false
 < }
 -- follow with tail=2: lines must keep coming after the 2-line window is full
 > GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-target&tail=2&follow=1
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson, Transfer-Encoding: chunked)
-< [+ 0.06s] {"event":"chunk","data":"tick 2"}
-< [+ 0.06s] {"event":"chunk","data":"tick 3"}
-< [+ 0.63s] {"event":"chunk","data":"tick 4"}
-< [+ 1.79s] {"event":"chunk","data":"tick 5"}
-< [+ 2.93s] {"event":"chunk","data":"tick 6"}
-< [+ 4.07s] {"event":"chunk","data":"tick 7"}
-< [+ 4.64s] {"event":"chunk","data":"tick 8"}
-< [+ 5.79s] {"event":"chunk","data":"tick 9"}
-< [+ 6.07s] {"event":"end","reason":"timeout"}
+< [+ 0.07s] {"event":"chunk","data":"tick 45"}
+< [+ 0.07s] {"event":"chunk","data":"tick 46"}
+< [+ 1.22s] {"event":"chunk","data":"tick 47"}
+< [+ 2.37s] {"event":"chunk","data":"tick 48"}
+< [+ 2.95s] {"event":"chunk","data":"tick 49"}
+< [+ 4.11s] {"event":"chunk","data":"tick 50"}
+< [+ 5.26s] {"event":"chunk","data":"tick 51"}
+< [+ 6.08s] {"event":"end","reason":"timeout"}
 -- follow returned after 6.08s
 
-RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; since=3 -> 200 3 lines ['tick 1', 'tick 2', 'tick 3']; follow 200 TE=chunked: 8 distinct ticks [2, 3, 4, 5, 6, 7, 8, 9], dups=0, ordered=True, first chunk +0.1s last chunk +5.8s, end={'event': 'end', 'reason': 'timeout'} in 6.1s
+RESULT 05: PASS -- tail lines=['tick 41', 'tick 42', 'tick 43', 'tick 44', 'tick 45']; since=3 -> 200 3 lines ['tick 44', 'tick 45', 'tick 46']; follow 200 TE=chunked: 7 distinct ticks [45, 46, 47, 48, 49, 50, 51], dups=0, ordered=True, first chunk +0.1s last chunk +5.3s, end={'event': 'end', 'reason': 'timeout'} in 6.1s

@@ -1,46 +1,46 @@
-# scenario 18 run from container dctl-e2e-harness at 2026-12-15T16:55:07Z
+# scenario 18 run from container dctl-e2e-harness at 2026-12-15T18:12:41Z
 
 ========================================================================
 == 18 body bounds from the harness: Content-Length 2 MiB (headers only) -> 413; 'abc' -> 400; /health after
-== at 2026-12-15T16:55:07Z
+== at 2026-12-15T18:12:41Z
 ========================================================================
 -- POST /v1/exec, Content-Length: 2097152, body NOT sent; response read right away
 >   POST /v1/exec HTTP/1.1
 >   Host: 172.21.0.1:18443
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   Content-Type: application/json
 >   Content-Length: 2097152
 >   Connection: close
 < HTTP/1.1 413 Content Too Large
 <   Server: dockerctl 
-<   Date: Tue, 15 Dec 2026 16:55:07 GMT
+<   Date: Tue, 15 Dec 2026 18:12:41 GMT
 <   Content-Type: application/json
 <   Content-Length: 126
 < {"error": {"code": "body_too_large", "message": "request body of 2097152 bytes exceeds the 1048576 byte limit", "fields": {}}}
 -- POST /v1/exec, Content-Length: abc
 >   POST /v1/exec HTTP/1.1
 >   Host: 172.21.0.1:18443
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   Content-Type: application/json
 >   Content-Length: abc
 >   Connection: close
 < HTTP/1.1 400 Bad Request
 <   Server: dockerctl 
-<   Date: Tue, 15 Dec 2026 16:55:07 GMT
+<   Date: Tue, 15 Dec 2026 18:12:41 GMT
 <   Content-Type: application/json
 <   Content-Length: 99
 < {"error": {"code": "invalid_argument", "message": "malformed Content-Length header", "fields": {}}}
 -- POST /v1/exec with a body exactly 1 byte over max_body_bytes (1 MiB + 1), body sent
 >   POST /v1/exec HTTP/1.1
 >   Host: 172.21.0.1:18443
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   Content-Type: application/json
 >   Content-Length: 1048577
 >   Connection: close
 >   <body 1048577 bytes>
 < HTTP/1.1 413 Content Too Large
 <   Server: dockerctl 
-<   Date: Tue, 15 Dec 2026 16:55:07 GMT
+<   Date: Tue, 15 Dec 2026 18:12:41 GMT
 <   Content-Type: application/json
 <   Content-Length: 126
 < {"error": {"code": "body_too_large", "message": "request body of 1048577 bytes exceeds the 1048576 byte limit", "fields": {}}}
@@ -56,18 +56,18 @@ RESULT 18: PASS -- CL=2MiB headers-only -> 413 body_too_large; CL=abc -> 400 inv
 
 ========================================================================
 == 18b OUTSIDER POST /v1/exec with a 100 KiB body -> 403 source_network_denied (body never read)
-== at 2026-12-15T16:55:08Z
+== at 2026-12-15T18:12:41Z
 ========================================================================
 >   POST /v1/exec HTTP/1.1
 >   Host: 172.21.0.1:18443
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   Content-Type: application/json
 >   Content-Length: 102400
 >   Connection: close
 >   <body 102400 bytes>
 < HTTP/1.1 403 Forbidden
 <   Server: dockerctl 
-<   Date: Tue, 15 Dec 2026 16:55:08 GMT
+<   Date: Tue, 15 Dec 2026 18:12:41 GMT
 <   Content-Type: application/json
 <   Content-Length: 121
 < {"error": {"code": "source_network_denied", "message": "request source is not inside an accepted network", "fields": {}}}
@@ -75,8 +75,8 @@ RESULT 18: PASS -- CL=2MiB headers-only -> 413 body_too_large; CL=abc -> 400 inv
 RESULT 18b: PASS -- outsider 100 KiB POST -> 403 source_network_denied (body sent;)
 
 # HOST EVIDENCE: audit.jsonl lines for this scenario
-{"ts":"2026-12-15T16:55:07.907923+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"body_too_large","error_code":"body_too_large"}
-{"ts":"2026-12-15T16:55:07.910848+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"invalid_argument","error_code":"invalid_argument"}
-{"ts":"2026-12-15T16:55:07.913534+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"body_too_large","error_code":"body_too_large"}
-{"ts":"2026-12-15T16:55:08.168085+00:00","peer_ip":"172.22.0.2","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"source_network_violation","error_code":"source_network_denied"}
+{"ts":"2026-12-15T18:12:41.642892+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"body_too_large","error_code":"body_too_large"}
+{"ts":"2026-12-15T18:12:41.645918+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"invalid_argument","error_code":"invalid_argument"}
+{"ts":"2026-12-15T18:12:41.648719+00:00","peer_ip":"172.21.0.3","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"body_too_large","error_code":"body_too_large"}
+{"ts":"2026-12-15T18:12:41.936618+00:00","peer_ip":"172.22.0.2","source_network":null,"identity_source":null,"identity":null,"endpoint":"/v1/exec","method":"POST","outcome":"source_network_violation","error_code":"source_network_denied"}
 HOST RESULT 18: PASS -- audit body_too_large 0->2, outsider source_network_denied 3->4, daemon still running

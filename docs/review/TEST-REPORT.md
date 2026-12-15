@@ -330,3 +330,32 @@ GREEN (throwaway container): **414 passed, 0 failed**, 3 skipped, 6 xfailed (tas
 - Fix: no `StateDirectory`. The installer re-asserts the layout, and the daemon user owns only `audit/`, `confirm/`, `compose/`, `.docker/` and a pre-created `last-good.jsonl`.
 
 Observation (documented, unchanged): a container that joins an accept_from network can be denied for up to `cache_refresh_s` (15 s), because the on-miss membership refresh is rate-limited. This is the existing RUNBOOK §C behaviour.
+
+## 12. Task 04: client, CLI, Hermes and pydantic-ai integration (2026-12-15)
+
+RED (`--runxfail`, before implementing): 6 failed.
+- RV-10 ×3: no `json_body`; no `exec`; no default `ca.crt`.
+- RV-23 ×3: an unkeyed POST was sent 3×; no `idempotency_key`; two job_ids for one key.
+
+With the route-coverage, CA, idempotency and pydantic-ai adapter tests added, the RED commit had 36 failing.
+
+**pydantic-ai verified, not assumed** (throwaway container, `pydantic-ai-slim` 2.81.0; `pydantic-ai-harness` 0.81.0 on PyPI):
+- `ApprovalRequired(metadata)` → `DeferredToolRequests` with `metadata[tool_call_id]`.
+- Resume with `DeferredToolResults(approvals, metadata)` → the tool runs once with `tool_call_approved=True` and `tool_call_metadata` set.
+- `AbstractCapability` has `get_toolset`/`get_instructions`.
+
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| `pytest tests` with pydantic-ai installed in the container | 488 passed, 0 failed, 3 skipped, **0 xfailed** (every review finding through task 04 is closed) |
+| `pytest tests` without pydantic-ai | 484 passed (adapter module skipped) |
+| logging `docker` shim | 0 docker calls |
+
+Real Docker e2e: **56/56 PASS**.
+
+| # | Evidence |
+|---|---|
+| 03 | 21 Python client methods + 21 CLI subcommands exercised from the harness (expected refusals included) |
+| 03 idempotency | same key → same `job_id`, `Idempotent-Replay: true`, one job; different argv → 409 `idempotency_conflict`; no CA → `no_ca` with 0 requests |
+| 03b | pydantic-ai inside the harness: `remove_container(dctl-e2e-victim)` → `DeferredToolRequests` (intent + approve command); host `dockerctl-confirm approve`; resume → victim destroyed **exactly once**; the agent removed its own sandbox without approval |

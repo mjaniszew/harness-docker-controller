@@ -293,3 +293,32 @@ Tests:
 E2E: new `tests/e2e/install_systemd.sh` (real systemd proof, 15 checks).
 
 Docs: RUNBOOK §A (install), §E (watchdog), §G (uninstall inventory), §H (rotation); the OVERVIEW logrotate gap is removed.
+
+## Task 04: client, CLI, Hermes, pydantic-ai (RV-10, RV-23), 2026-12-15
+
+Changed:
+- `client/dockerctl_client.py`
+  - `request(json_body, headers, idempotency_key)`; 21 route helpers.
+  - CA fail-closed default chain.
+  - Mutating requests are retried only with a key.
+- `client/dockerctl`: a spec-driven subcommand per route.
+- `hermes/dockerctl_tool.py`: a function per route.
+- New `dockerctl/routes.py` (route table).
+- `dockerctl/api.py`: `Idempotency-Key` replay cache (2xx only; 409 `idempotency_conflict`).
+- `dockerctl/client.py` deleted (second client).
+- New `client/pydantic_ai_dockerctl.py`: a `DockerCtl` capability with 15 tools; the confirm gate maps to `ApprovalRequired`; `tool_call_id` is the idempotency key.
+- New `skills/dockerctl/SKILL.md`.
+
+Tests:
+- RV-10/23 markers removed, plus route coverage, CA, helper and daemon idempotency tests.
+- New `tests/review/test_rv_10_pydantic_adapter.py`.
+- Intentionally changed:
+  - `test_client_lib` moved to the standalone client
+  - `test_gate_store` reads at a fixed time (it depended on host uptime)
+
+E2E:
+- 03 covers every client/CLI method plus idempotency.
+- New 03b runs a pydantic-ai agent with host approval, using a new `dctl-e2e-victim` container.
+- `run_e2e.sh` no longer deletes the systemd proof log.
+
+Docs: RUNBOOK §K, OVERVIEW, `examples/client_examples.sh`, new `examples/pydantic_ai_agent.py`.

@@ -33,13 +33,19 @@ HBAD="dctl-e2e-harness:bad"
 HLAST="dctl-e2e-harness:last-good"   # created by the daemon's SelfUpdateDriver
 BAD_SRC="dctl-e2e-badsrc"
 SBX="dockerctl-sbx-e2e"
+# task 04: confirm-gated removal target of 03b (matches [containers], on ${NET})
+VICTIM="dctl-e2e-victim"
+# task 04: sandboxes created (and deleted) by 03 / 03b
+SBX_T04="dockerctl-sbx-py03 dockerctl-sbx-cli03 dockerctl-sbx-pai03b"
 PULLED=""          # space-separated images pulled by THIS run (removed at exit)
 TAGGED=""          # tags created by THIS run
 TMP=""
 EVENTS_PID=""
+VEV_PID=""
 
 mkdir -p "${LOG_DIR}"
-rm -f "${LOG_DIR}"/*.log
+# keep the separate systemd install proof (tests/e2e/install_systemd.sh)
+find "${LOG_DIR}" -maxdepth 1 -name '*.log' ! -name '20-install-systemd.log' -delete
 
 log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "${LOG_DIR}/00-setup.log" >&2; }
 
@@ -48,6 +54,7 @@ cleanup() {
   set +e
   log "cleanup (script rc=${rc})"
   [ -n "${EVENTS_PID}" ] && kill "${EVENTS_PID}" >/dev/null 2>&1
+  [ -n "${VEV_PID}" ] && kill "${VEV_PID}" >/dev/null 2>&1
   if docker ps -a --format '{{.Names}}' | grep -qx "${DAEMON}"; then
     docker logs "${DAEMON}" > "${LOG_DIR}/98-daemon-stdout.log" 2>&1
   fi
@@ -58,15 +65,18 @@ cleanup() {
     docker compose --project-directory "${TMP}/${PROJECT}" -f "${TMP}/${PROJECT}/compose.yaml" \
       down --timeout 1 >/dev/null 2>&1
   fi
-  docker rm -f "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${CLI_SRC}" "${BAD_SRC}" "${SBX}" >/dev/null 2>&1
+  docker rm -f "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${CLI_SRC}" "${BAD_SRC}" "${SBX}" \
+    "${VICTIM}" ${SBX_T04} >/dev/null 2>&1
   # /v1/run leftovers: anything still attached to the throwaway networks
   for n in "${NET}" "${OTHER_NET}"; do
     ids="$(docker ps -aq --filter "network=${n}" 2>/dev/null)"
     [ -n "${ids}" ] && docker rm -f ${ids} >/dev/null 2>&1
   done
-  if [ -n "${TMP}" ] && [ -f "${TMP}/shared/reconcile_container" ]; then
-    docker rm -f "$(cat "${TMP}/shared/reconcile_container")" >/dev/null 2>&1
-  fi
+  for f in reconcile_container idem_run_container; do
+    if [ -n "${TMP}" ] && [ -f "${TMP}/shared/${f}" ]; then
+      docker rm -f "$(cat "${TMP}/shared/${f}")" >/dev/null 2>&1
+    fi
+  done
   docker network rm "${NET}" "${OTHER_NET}" >/dev/null 2>&1
   for t in ${TAGGED}; do docker rmi "${t}" >/dev/null 2>&1; done
   for i in ${PULLED}; do docker rmi "${i}" >/dev/null 2>&1; done
@@ -100,7 +110,7 @@ trap 'exit 130' INT TERM
 # ------------------------------------------------------------------ preflight
 log "repo=${REPO}"
 log "docker server $(docker version --format '{{.Server.Version}}') / $(docker info --format '{{.OperatingSystem}}')"
-for n in "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${BAD_SRC}" "${SBX}"; do
+for n in "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${BAD_SRC}" "${SBX}" "${VICTIM}" ${SBX_T04}; do
   if docker ps -a --format '{{.Names}}' | grep -qx "${n}"; then
     log "FATAL: container ${n} already exists; refusing to touch it"; exit 1
   fi
@@ -231,7 +241,8 @@ run_default_ttl_s = 60
 run_ttl_cap_s = 120
 
 [containers]
-target = ^dctl-e2e-(target|outsider)$
+; task 04: dctl-e2e-victim is the confirm-gated remove_container target of 03b
+target = ^dctl-e2e-(target|outsider|victim)$
 harness = ^dctl-e2e-harness$
 
 [compose]
@@ -259,7 +270,8 @@ EOF
 sed "s/${TOKEN}/${TOKEN:0:6}...(redacted)/" "${TMP}/state/dockerctl.ini" > "${LOG_DIR}/00-config.ini.log"
 
 # ------------------------------------------------------------------ harness compose project
-cp "${REPO}/client/dockerctl" "${REPO}/client/dockerctl_client.py" "${TMP}/harness/client/"
+cp "${REPO}/client/dockerctl" "${REPO}/client/dockerctl_client.py" \
+  "${REPO}/client/pydantic_ai_dockerctl.py" "${TMP}/harness/client/"
 cp "${REPO}/tests/e2e/scenarios.py" "${TMP}/harness/scenarios.py"
 cat > "${TMP}/${PROJECT}/compose.yaml" <<EOF
 name: ${PROJECT}
@@ -275,6 +287,7 @@ services:
       E2E_TARGET: "${TARGET}"
       E2E_OUTSIDER: "${OUTSIDER}"
       E2E_RUN_IMAGE: "${RUN_TAG}"
+      E2E_VICTIM: "${VICTIM}"
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ${TMP}/harness/client:/opt/client:ro
@@ -298,6 +311,7 @@ cp "${TMP}/${PROJECT}/compose.yaml" "${LOG_DIR}/00-compose.yaml.log"
 # ------------------------------------------------------------------ containers
 docker run -d --name "${TARGET}" --network "${NET}" --init "${ALPINE_IMG}" \
   sh -c 'i=0; while :; do echo "tick $i"; i=$((i+1)); sleep 1; done' >/dev/null
+docker run -d --name "${VICTIM}" --network "${NET}" --init "${ALPINE_IMG}" sleep 100000 >/dev/null
 docker run -d --name "${OUTSIDER}" --network "${OTHER_NET}" --init \
   -e E2E_BASE_URL="${BASE_URL}" -e E2E_TARGET="${TARGET}" -e PYTHONDONTWRITEBYTECODE=1 \
   -v "${TMP}/harness/scenarios.py:/opt/e2e/scenarios.py:ro" \
@@ -352,6 +366,92 @@ fi
 sc 01-health-version 01
 sc 02-bad-token 02
 sc 03-client-jobs 03
+{
+  echo
+  echo "# HOST EVIDENCE after 03: sandboxes py03/cli03 and the replayed run container must be gone"
+  echo "\$ docker ps -a --filter name=dockerctl-sbx- --filter name=dockerctl-run-"
+  docker ps -a --filter name=dockerctl-sbx- --filter name=dockerctl-run- --format 'table {{.Names}}\t{{.Status}}'
+  IDEM_RUN_JOB="$(cat "${TMP}/shared/idem_run_job" 2>/dev/null || true)"
+  N_IDEM="$(docker ps -a --filter "label=dockerctl.job_id=${IDEM_RUN_JOB:-none}" -q | wc -l | tr -d ' ')"
+  LEFT03=""
+  for n in dockerctl-sbx-py03 dockerctl-sbx-cli03; do
+    if docker ps -a --format '{{.Names}}' | grep -qx "${n}"; then LEFT03="${LEFT03} ${n}"; fi
+  done
+  if [ -n "${IDEM_RUN_JOB}" ] && [ "${N_IDEM}" = "0" ] && [ -z "${LEFT03}" ]; then
+    echo "HOST RESULT 03: PASS -- py03/cli03 sandboxes deleted; replayed run job ${IDEM_RUN_JOB} has no container left (cancelled)"
+  else
+    echo "HOST RESULT 03: FAIL -- left sandboxes='${LEFT03}' idem run job='${IDEM_RUN_JOB}' containers=${N_IDEM}"
+  fi
+} >> "${LOG_DIR}/03-client-jobs.log" 2>&1
+
+# ---- 03b pydantic-ai adapter (task 04): pip install INSIDE the throwaway
+#      harness container only; phase 1 defers remove_container(victim), the
+#      HOST approves with dockerctl-confirm, phase 2 resumes in the same process
+F03B="${LOG_DIR}/03b-pydantic-ai.log"
+# container state, or "absent" (docker inspect prints an empty line before failing)
+cstate() { local st; st="$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | tr -d '\n' || true)"; echo "${st:-absent}"; }
+{
+  echo "# HOST: pip install pydantic-ai-slim==2.81.0 inside ${HARNESS} (throwaway container; nothing on the host)"
+  PIPRC=0
+  docker exec "${HARNESS}" pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore \
+    -q pydantic-ai-slim==2.81.0 2>&1 | tail -n 20 || PIPRC=$?
+  echo "# pip exit=${PIPRC}"
+  docker exec "${HARNESS}" pip show pydantic-ai-slim 2>&1 | head -n 2
+} >> "${F03B}" 2>&1
+rm -f "${TMP}/shared/pai_intent" "${TMP}/shared/pai_approved"
+VICTIM_ID="$(docker inspect -f '{{.Id}}' "${VICTIM}")"
+echo "# HOST: ${VICTIM} id=${VICTIM_ID:0:12} state=$(docker inspect -f '{{.State.Status}}' "${VICTIM}")" >> "${F03B}"
+docker events --filter "container=${VICTIM_ID}" --filter event=destroy \
+  --format '{{.TimeNano}} {{.Action}} name={{.Actor.Attributes.name}}' > "${TMP}/victim-events.txt" 2>&1 &
+VEV_PID=$!
+sleep 1
+sc 03b-pydantic-ai 03b &
+PAI_PID=$!
+PAI_INTENT=""
+for _ in $(seq 1 240); do
+  PAI_INTENT="$(cat "${TMP}/shared/pai_intent" 2>/dev/null || true)"
+  [ -n "${PAI_INTENT}" ] && break
+  kill -0 "${PAI_PID}" 2>/dev/null || break
+  sleep 0.5
+done
+if [ -n "${PAI_INTENT}" ] && [ "${PAI_INTENT}" != "NONE" ]; then
+  V_PHASE1="$(cstate "${VICTIM}")"
+  {
+    echo
+    echo "# HOST: phase 1 ended with intent ${PAI_INTENT}; ${VICTIM} state=${V_PHASE1} (must still exist)"
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${PAI_INTENT} --state-dir ${TMP}/state"
+    ARC=0
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${PAI_INTENT}" --state-dir "${TMP}/state" 2>&1 || ARC=$?
+    echo "# exit=${ARC}"
+  } >> "${F03B}" 2>&1
+  touch "${TMP}/shared/pai_approved"
+else
+  V_PHASE1="n/a"
+  echo "# HOST: no intent recorded by phase 1 (intent='${PAI_INTENT}')" >> "${F03B}"
+fi
+wait "${PAI_PID}" || true
+sleep 2
+kill "${VEV_PID}" >/dev/null 2>&1 || true
+wait "${VEV_PID}" 2>/dev/null || true
+VEV_PID=""
+{
+  echo
+  echo "# HOST EVIDENCE: docker events (destroy) for ${VICTIM} during 03b"
+  cat "${TMP}/victim-events.txt"
+  N_DESTROY="$(grep -c ' destroy ' "${TMP}/victim-events.txt" || true)"; N_DESTROY="${N_DESTROY:-0}"
+  V_AFTER="$(cstate "${VICTIM}")"
+  S_AFTER="$(cstate dockerctl-sbx-pai03b)"
+  echo "\$ docker ps -a --filter name=${VICTIM} --filter name=dockerctl-sbx-pai03b"
+  docker ps -a --filter "name=${VICTIM}" --filter name=dockerctl-sbx-pai03b --format 'table {{.Names}}\t{{.Status}}'
+  if [ "${V_PHASE1}" = "running" ] && [ "${N_DESTROY}" = "1" ] && [ "${V_AFTER}" = "absent" ] \
+     && [ "${S_AFTER}" = "absent" ]; then
+    echo "HOST RESULT 03b: PASS -- ${VICTIM} still running after phase 1, destroyed exactly once (${N_DESTROY} destroy event) after the host-approved resume; sandbox dockerctl-sbx-pai03b gone"
+  else
+    echo "HOST RESULT 03b: FAIL -- victim after phase1=${V_PHASE1} destroy events=${N_DESTROY} victim now=${V_AFTER} sandbox now=${S_AFTER}"
+  fi
+} >> "${F03B}" 2>&1
 sc 04-exec 04
 sc 05-logs 05
 

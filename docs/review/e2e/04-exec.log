@@ -1,62 +1,62 @@
-# scenario 04 run from container dctl-e2e-harness at 2026-12-15T16:54:28Z
+# scenario 04 run from container dctl-e2e-harness at 2026-12-15T18:12:00Z
 
 ========================================================================
 == 04 exec into sibling dctl-e2e-target: uname -a, echo hi (+ poll + stream)
-== at 2026-12-15T16:54:28Z
+== at 2026-12-15T18:12:01Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/exec
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   body: {"container": "dctl-e2e-target", "argv": ["uname", "-a"], "timeout_s": 20}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "66efdd9d6f734fb39adb76ca3147bf20"
+<   "job_id": "78c94bf979544fab94924ff13237f8c7"
 < }
--- final poll of job 66efdd9d6f734fb39adb76ca3147bf20:
-> GET https://172.21.0.1:18443/v1/exec/66efdd9d6f734fb39adb76ca3147bf20
->   Authorization: Bearer b72777...(redacted, len=64)
+-- final poll of job 78c94bf979544fab94924ff13237f8c7:
+> GET https://172.21.0.1:18443/v1/exec/78c94bf979544fab94924ff13237f8c7
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "66efdd9d6f734fb39adb76ca3147bf20",
+<   "job_id": "78c94bf979544fab94924ff13237f8c7",
 <   "kind": "exec",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:54:28.505898+00:00",
-<   "duration_ms": 68,
+<   "created_at": "2026-12-15T18:12:01.298926+00:00",
+<   "duration_ms": 69,
 <   "bytes_out": 86,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/66efdd9d6f734fb39adb76ca3147bf20/stream
->   Authorization: Bearer b72777...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/78c94bf979544fab94924ff13237f8c7/stream
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
-< {"seq":1,"byte_offset":0,"stream":"stdout","data":"Linux 04839fc17630 6.12.76-linuxkit #1 SMP Fri May  1 14:35:41 UTC 2026 aarch64 Linux\n"}
-< {"exit_code":0,"duration_ms":68}
+< {"seq":1,"byte_offset":0,"stream":"stdout","data":"Linux 4341de31ff2c 6.12.76-linuxkit #1 SMP Fri May  1 14:35:41 UTC 2026 aarch64 Linux\n"}
+< {"exit_code":0,"duration_ms":69}
 > POST https://172.21.0.1:18443/v1/exec
->   Authorization: Bearer b72777...(redacted, len=64)
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 >   body: {"container": "dctl-e2e-target", "argv": ["echo", "hi"], "timeout_s": 20}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "345f9627333f4ced9af2659db522ed99"
+<   "job_id": "61ad9586e5db449ca78237cfcaee238a"
 < }
--- final poll of job 345f9627333f4ced9af2659db522ed99:
-> GET https://172.21.0.1:18443/v1/exec/345f9627333f4ced9af2659db522ed99
->   Authorization: Bearer b72777...(redacted, len=64)
+-- final poll of job 61ad9586e5db449ca78237cfcaee238a:
+> GET https://172.21.0.1:18443/v1/exec/61ad9586e5db449ca78237cfcaee238a
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "345f9627333f4ced9af2659db522ed99",
+<   "job_id": "61ad9586e5db449ca78237cfcaee238a",
 <   "kind": "exec",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:54:28.704158+00:00",
-<   "duration_ms": 70,
+<   "created_at": "2026-12-15T18:12:01.498737+00:00",
+<   "duration_ms": 69,
 <   "bytes_out": 3,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/345f9627333f4ced9af2659db522ed99/stream
->   Authorization: Bearer b72777...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/61ad9586e5db449ca78237cfcaee238a/stream
+>   Authorization: Bearer d9f40a...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stdout","data":"hi\n"}
-< {"exit_code":0,"duration_ms":70}
+< {"exit_code":0,"duration_ms":69}
 
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True

@@ -1,9 +1,9 @@
 [server]
 listen_port = 18443
 allow_loopback = false
-state_dir = /private/tmp/dctl-e2e.32FeJB/state
-cert_file = /private/tmp/dctl-e2e.32FeJB/certs/server.crt
-key_file = /private/tmp/dctl-e2e.32FeJB/certs/server.key
+state_dir = /private/tmp/dctl-e2e.vtuzRu/state
+cert_file = /private/tmp/dctl-e2e.vtuzRu/certs/server.crt
+key_file = /private/tmp/dctl-e2e.vtuzRu/certs/server.key
 
 [networks]
 accept_from = bob-harness-network
@@ -12,7 +12,7 @@ cache_refresh_s = 2
 refresh_on_miss = true
 
 [auth]
-keys = b72777...(redacted)
+keys = d9f40a...(redacted)
 boot_fail_closed = true
 
 [limits]
@@ -26,14 +26,15 @@ run_default_ttl_s = 60
 run_ttl_cap_s = 120
 
 [containers]
-target = ^dctl-e2e-(target|outsider)$
+; task 04: dctl-e2e-victim is the confirm-gated remove_container target of 03b
+target = ^dctl-e2e-(target|outsider|victim)$
 harness = ^dctl-e2e-harness$
 
 [compose]
-pinned_project_dir = /private/tmp/dctl-e2e.32FeJB/dctl-e2e-harness
+pinned_project_dir = /private/tmp/dctl-e2e.vtuzRu/dctl-e2e-harness
 compose_files = compose.yaml
 ; task 07: the harness bind-mounts its client/secrets/shared dirs from TMP
-bind_allow = /private/tmp/dctl-e2e.32FeJB
+bind_allow = /private/tmp/dctl-e2e.vtuzRu
 ; task 03: /v1/self/update recreates this compose service (key, not container_name)
 agent_service = harness
 health_timeout_s = 60

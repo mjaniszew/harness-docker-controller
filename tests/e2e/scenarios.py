@@ -18,6 +18,7 @@ response status and response body. The token is redacted to 6 chars.
 
 import json
 import os
+import re
 import secrets
 import ssl
 import subprocess
@@ -65,14 +66,21 @@ def _ctx():
     return ssl.create_default_context(cafile=CA)
 
 
-def req(method, path, body=None, tok="DEFAULT", timeout=30, quiet=False):
-    """One raw request; returns (status, parsed_body_or_text). Never retries."""
+LAST_HEADERS = {}  # response headers of the most recent req() (task 04: Idempotent-Replay)
+
+
+def req(method, path, body=None, tok="DEFAULT", timeout=30, quiet=False, headers=None):
+    """One raw request; returns (status, parsed_body_or_text). Never retries.
+    The response headers are left in LAST_HEADERS."""
     if tok == "DEFAULT":
         tok = token()
     url = BASE + path
     r = urllib.request.Request(url, method=method)
     if tok is not None:
         r.add_header("Authorization", "Bearer " + tok)
+    for hk, hv in (headers or {}).items():
+        r.add_header(hk, hv)
+    LAST_HEADERS.clear()
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -80,6 +88,8 @@ def req(method, path, body=None, tok="DEFAULT", timeout=30, quiet=False):
     if not quiet:
         out("> %s %s" % (method, url))
         out(">   Authorization: Bearer %s" % redact(tok))
+        for hk, hv in (headers or {}).items():
+            out(">   %s: %s" % (hk, hv))
         if body is not None:
             out(">   body: %s" % json.dumps(body))
     status = None
@@ -90,10 +100,13 @@ def req(method, path, body=None, tok="DEFAULT", timeout=30, quiet=False):
             status = resp.status
             text = resp.read().decode("utf-8", "replace")
             ctype = resp.headers.get("Content-Type", "")
+            LAST_HEADERS.update({k.lower(): v for k, v in resp.headers.items()})
     except urllib.error.HTTPError as exc:
         status = exc.code
         text = exc.read().decode("utf-8", "replace")
         ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+        if exc.headers:
+            LAST_HEADERS.update({k.lower(): v for k, v in exc.headers.items()})
     except Exception as exc:  # connection-level failure: record it
         if not quiet:
             out("< CONNECTION ERROR: %r" % (exc,))
@@ -167,33 +180,486 @@ def s02_bad_token():
                                                  if isinstance(b1, dict) else b1))
 
 
-def s03_client():
-    header("03 jobs/health via the REAL client CLI + Python client library")
+_CT_RE = re.compile(r'("confirmation_token"\s*:\s*")([^"]{6})[^"]*(")')
+
+
+def scrub(text):
+    """Redact the bearer token and any confirmation token in free text."""
+    text = str(text)
+    try:
+        tok = token()
+    except OSError:
+        tok = ""
+    if tok:
+        text = text.replace(tok, redact(tok))
+    return _CT_RE.sub(lambda m: m.group(1) + m.group(2) + '...(redacted)' + m.group(3), text)
+
+
+def _client_mod():
+    if "/opt/client" not in sys.path:
+        sys.path.insert(0, "/opt/client")
+    import dockerctl_client  # noqa: E402
+    return dockerctl_client
+
+
+def _ecode(res_or_err):
+    err = res_or_err.error if hasattr(res_or_err, "error") else res_or_err
+    return (err or {}).get("code") if isinstance(err, dict) else None
+
+
+class _Tally:
+    """Per-method status table for scenario 03."""
+
+    def __init__(self):
+        self.rows = []
+
+    def add(self, surface, method, ok, detail):
+        self.rows.append((surface, method, bool(ok), detail))
+        out("   [%s] %-18s %s  %s" % (surface, method, "ok " if ok else "BAD", scrub(detail)))
+
+    def failed(self):
+        return [(s, m) for s, m, ok, _ in self.rows if not ok]
+
+
+def _py_poll(c, job_id, deadline_s=60):
+    end = time.monotonic() + deadline_s
+    res = None
+    while time.monotonic() < end:
+        res = c.exec_status(job_id)
+        if res.ok and isinstance(res.body, dict) and res.body.get("state") != "running":
+            break
+        time.sleep(0.5)
+    return res
+
+
+def _job_done(res, want_exit=0):
+    b = res.body if res is not None and isinstance(res.body, dict) else {}
+    return b.get("state") == "exited" and b.get("exit_code") == want_exit, \
+        "state=%s exit=%s" % (b.get("state"), b.get("exit_code"))
+
+
+def _s03_python(t):
+    """Every DockerCtlClient route method (self_restart: existence only)."""
+    m = _client_mod()
+    c = m.DockerCtlClient(BASE, secrets_dir="/run/secrets/dockerctl")
+    out("-- python: DockerCtlClient(%s, secrets_dir=/run/secrets/dockerctl) (CA from <secrets_dir>/ca.crt)" % BASE)
+    r = c.health(); t.add("py", "health", r.ok and r.status == 200, "%s %s" % (r.status, r.body))
+    r = c.version(); t.add("py", "version", r.ok and "version" in (r.body or {}), "%s %s" % (r.status, r.body))
+    r = c.jobs(); t.add("py", "jobs", r.ok and "jobs" in (r.body or {}), "%s jobs=%d" % (
+        r.status, len((r.body or {}).get("jobs") or [])))
+    r = c.exec(["echo", "py03-exec"], container=TARGET, timeout_s=20)
+    t.add("py", "exec", r.status == 202 and bool((r.body or {}).get("job_id")), "%s %s" % (r.status, r.body))
+    jid = (r.body or {}).get("job_id") if isinstance(r.body, dict) else None
+    if jid:
+        st = _py_poll(c, jid)
+        ok, d = _job_done(st)
+        t.add("py", "exec_status", st.ok and ok, "%s %s" % (st.status, d))
+        ev = c.exec_stream(jid)
+        txt = "".join(e.get("data", "") for e in (ev.body or []) if isinstance(e, dict))
+        t.add("py", "exec_stream", ev.ok and isinstance(ev.body, list) and "py03-exec" in txt,
+              "%s %d events stdout=%r" % (ev.status, len(ev.body or []), txt.strip()))
+        cn = c.exec_cancel(jid)
+        t.add("py", "exec_cancel", cn.status == 200 and (cn.body or {}).get("job_id") == jid,
+              "%s %s (job already finished: state is kept)" % (cn.status, cn.body))
+    r = c.run(RUN_IMAGE, ["echo", "py03-run"], ttl_s=20)
+    ok = r.status == 202 and isinstance(r.body, dict)
+    if ok:
+        st = _py_poll(c, r.body["job_id"])
+        ok, d = _job_done(st)
+        ev = c.exec_stream(r.body["job_id"])
+        txt = "".join(e.get("data", "") for e in (ev.body or []) if isinstance(e, dict))
+        ok = ok and "py03-run" in txt
+        d = "202 %s %s stdout=%r" % (r.body.get("container"), d, txt.strip())
+    else:
+        d = "%s %s" % (r.status, r.body)
+    t.add("py", "run", ok, d)
+    r = c.logs(TARGET, tail=3)
+    t.add("py", "logs", r.ok and bool((r.body or {}).get("lines")), "%s lines=%s" % (
+        r.status, (r.body or {}).get("lines") if isinstance(r.body, dict) else r.body))
+    r = c.compose("logs")
+    ok = r.status == 202 and isinstance(r.body, dict) and bool(r.body.get("job_id"))
+    d = "%s %s" % (r.status, r.body)
+    if ok:
+        st = _py_poll(c, r.body["job_id"], deadline_s=60)
+        ok, d2 = _job_done(st)
+        d += " job " + d2
+    t.add("py", "compose(logs)", ok, d)
+    r = c.confirm_redeem("int-e2e03-unknown")
+    t.add("py", "confirm_redeem", r.status == 403 and _ecode(r) == "confirm_expired",
+          "%s %s (unknown intent)" % (r.status, _ecode(r)))
+    r = c.containers()
+    names = [x.get("name") for x in ((r.body or {}).get("containers") or [])] if isinstance(r.body, dict) else []
+    t.add("py", "containers", r.ok and TARGET in names, "%s names=%s" % (r.status, names))
+    r = c.container(TARGET)
+    t.add("py", "container", r.ok and (r.body or {}).get("name") == TARGET, "%s name=%s state=%s owned=%s" % (
+        r.status, (r.body or {}).get("name"), (r.body or {}).get("state"), (r.body or {}).get("owned")))
+    _lifecycle_py(t, c, "py03")
+    r = c.container_recreate(TARGET)
+    t.add("py", "container_recreate", r.status == 403 and _ecode(r) == "not_compose_service",
+          "%s %s (target is not a compose service)" % (r.status, _ecode(r)))
+    r = c.self_update("evil.example/not-allowed:1")
+    t.add("py", "self_update", r.status == 400 and _ecode(r) == "image_not_allowed",
+          "%s %s (non-allowlisted image; real updates are 15/16)" % (r.status, _ecode(r)))
+    t.add("py", "self_restart", callable(getattr(c, "self_restart", None)),
+          "method present, NOT called (scenario 14 restarts the harness)")
+    return c, m
+
+
+def _lifecycle_py(t, c, suffix):
+    name = "dockerctl-sbx-" + suffix
+    r = c.sandbox_create(SLEEPER_IMAGE, argv=["echo", "x"], name_suffix=suffix)
+    t.add("py", "sandbox_create", r.status == 201 and (r.body or {}).get("container") == name,
+          "%s %s" % (r.status, r.body))
+    for verb in ("stop", "start", "restart"):
+        r = getattr(c, "container_" + verb)(name)
+        ok = r.status == 202 and isinstance(r.body, dict) and r.body.get("action") == verb
+        d = "%s %s" % (r.status, r.body)
+        if ok:
+            st = _py_poll(c, r.body["job_id"])
+            ok, d2 = _job_done(st)
+            d = "202 job %s" % d2
+        t.add("py", "container_" + verb, ok, d)
+    r = c.container_delete(name)
+    t.add("py", "container_delete", r.status == 200 and (r.body or {}).get("removed") is True,
+          "%s %s (owned sandbox: no approval)" % (r.status, r.body))
+
+
+def _cli(args, idem=None):
+    """Run client/dockerctl; returns (rc, parsed JSON from stdout or stderr)."""
     env = dict(os.environ)
     env["DOCKERCTL_BASE_URL"] = BASE
-    env["DOCKERCTL_CA_FILE"] = CA
-    env.pop("DOCKERCTL_TOKEN", None)
-    results = []
-    for sub in ("health", "jobs"):
-        cmd = [sys.executable, "/opt/client/dockerctl", sub]
-        out("$ DOCKERCTL_BASE_URL=%s DOCKERCTL_CA_FILE=%s %s" % (BASE, CA, " ".join(cmd)))
-        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
-        out("  rc=%s" % p.returncode)
-        out("  stdout: %s" % p.stdout.strip())
-        out("  stderr: %s" % p.stderr.strip())
-        results.append(p.returncode)
-    out("")
-    out("$ python: DockerCtlClient(BASE, ca_file=CA).health()/.jobs()  (token from /run/secrets/dockerctl/token)")
-    sys.path.insert(0, "/opt/client")
-    import dockerctl_client  # noqa: E402
+    env["DOCKERCTL_SECRETS_DIR"] = "/run/secrets/dockerctl"
+    for k in ("DOCKERCTL_TOKEN", "DOCKERCTL_CA_FILE"):
+        env.pop(k, None)
+    cmd = [sys.executable, "/opt/client/dockerctl"]
+    if idem:
+        cmd += ["--idempotency-key", idem]
+    cmd += list(args)
+    out("$ dockerctl %s" % " ".join(cmd[2:]))
+    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    raw = p.stdout.strip() or p.stderr.strip()
+    out("  rc=%s %s" % (p.returncode, scrub(raw)[:600]))
+    try:
+        parsed = json.loads(raw.splitlines()[-1]) if raw else None
+    except ValueError:
+        parsed = raw
+    return p.returncode, parsed
 
-    c = dockerctl_client.DockerCtlClient(BASE, ca_file=CA)
-    h = c.health()
-    j = c.jobs()
-    out("  health -> %r body=%s" % (h, json.dumps(h.body)))
-    out("  jobs   -> %r body=%s" % (j, json.dumps(j.body)))
-    ok = results == [0, 0] and h.ok and j.ok
-    verdict("03", ok, "cli rc=%s; lib health.ok=%s jobs.ok=%s status=%s" % (results, h.ok, j.ok, j.status))
+
+def _cli_poll(job_id, deadline_s=60):
+    end = time.monotonic() + deadline_s
+    rc, j = None, None
+    while time.monotonic() < end:
+        rc, j = _cli(["exec-status", job_id])
+        b = (j or {}).get("body") if isinstance(j, dict) else None
+        if rc == 0 and isinstance(b, dict) and b.get("state") != "running":
+            return rc, b
+        time.sleep(0.5)
+    return rc, (j or {}).get("body") if isinstance(j, dict) else j
+
+
+def _cli_err(j):
+    return ((j or {}).get("error") or {}).get("code") if isinstance(j, dict) else None
+
+
+def _cli_body(j):
+    return (j or {}).get("body") if isinstance(j, dict) else None
+
+
+def _s03_cli(t):
+    """Every CLI subcommand (self-restart: --help only)."""
+    for sub in ("health", "version", "jobs"):
+        rc, j = _cli([sub])
+        t.add("cli", sub, rc == 0 and (j or {}).get("status") == 200, "rc=%s status=%s" % (rc, (j or {}).get("status")))
+    rc, j = _cli(["exec", "--timeout-s", "20", TARGET, "--", "echo", "cli03-exec"])
+    jid = (_cli_body(j) or {}).get("job_id")
+    t.add("cli", "exec", rc == 0 and bool(jid), "rc=%s job=%s" % (rc, jid))
+    if jid:
+        rc, b = _cli_poll(jid)
+        t.add("cli", "exec-status", rc == 0 and (b or {}).get("state") == "exited" and (b or {}).get("exit_code") == 0,
+              "rc=%s state=%s exit=%s" % (rc, (b or {}).get("state"), (b or {}).get("exit_code")))
+        rc, j = _cli(["exec-stream", jid])
+        evs = _cli_body(j) or []
+        txt = "".join(e.get("data", "") for e in evs if isinstance(e, dict))
+        t.add("cli", "exec-stream", rc == 0 and "cli03-exec" in txt, "rc=%s stdout=%r" % (rc, txt.strip()))
+        rc, j = _cli(["exec-cancel", jid])
+        t.add("cli", "exec-cancel", rc == 0 and (_cli_body(j) or {}).get("job_id") == jid,
+              "rc=%s %s" % (rc, _cli_body(j)))
+    rc, j = _cli(["run", "--ttl-s", "20", RUN_IMAGE, "--", "echo", "cli03-run"])
+    rb = _cli_body(j) or {}
+    ok = rc == 0 and bool(rb.get("job_id"))
+    d = "rc=%s %s" % (rc, rb)
+    if ok:
+        prc, pb = _cli_poll(rb["job_id"])
+        src, sj = _cli(["exec-stream", rb["job_id"]])
+        txt = "".join(e.get("data", "") for e in (_cli_body(sj) or []) if isinstance(e, dict))
+        ok = (pb or {}).get("state") == "exited" and (pb or {}).get("exit_code") == 0 and "cli03-run" in txt
+        d = "rc=0 %s state=%s exit=%s stdout=%r" % (rb.get("container"), (pb or {}).get("state"),
+                                                    (pb or {}).get("exit_code"), txt.strip())
+    t.add("cli", "run", ok, d)
+    rc, j = _cli(["logs", "--tail", "3", TARGET])
+    t.add("cli", "logs", rc == 0 and bool((_cli_body(j) or {}).get("lines")), "rc=%s lines=%s" % (
+        rc, (_cli_body(j) or {}).get("lines")))
+    rc, j = _cli(["compose", "logs"])
+    cb = _cli_body(j) or {}
+    ok = rc == 0 and bool(cb.get("job_id"))
+    d = "rc=%s %s" % (rc, cb)
+    if ok:
+        prc, pb = _cli_poll(cb["job_id"])
+        ok = (pb or {}).get("state") == "exited" and (pb or {}).get("exit_code") == 0
+        d += " job state=%s exit=%s" % ((pb or {}).get("state"), (pb or {}).get("exit_code"))
+    t.add("cli", "compose logs", ok, d)
+    rc, j = _cli(["confirm-redeem", "int-e2e03-cli-unknown"])
+    t.add("cli", "confirm-redeem", rc == 1 and (j or {}).get("status") == 403 and _cli_err(j) == "confirm_expired",
+          "rc=%s %s %s" % (rc, (j or {}).get("status"), _cli_err(j)))
+    rc, j = _cli(["containers"])
+    names = [x.get("name") for x in ((_cli_body(j) or {}).get("containers") or [])]
+    t.add("cli", "containers", rc == 0 and TARGET in names, "rc=%s names=%s" % (rc, names))
+    rc, j = _cli(["container", TARGET])
+    t.add("cli", "container", rc == 0 and (_cli_body(j) or {}).get("name") == TARGET, "rc=%s state=%s" % (
+        rc, (_cli_body(j) or {}).get("state")))
+    name = "dockerctl-sbx-cli03"
+    rc, j = _cli(["sandbox-create", "--argv", '["echo","x"]', "--name-suffix", "cli03", SLEEPER_IMAGE])
+    t.add("cli", "sandbox-create", rc == 0 and (j or {}).get("status") == 201
+          and (_cli_body(j) or {}).get("container") == name, "rc=%s %s" % (rc, _cli_body(j)))
+    for verb in ("stop", "start", "restart"):
+        rc, j = _cli(["container-" + verb, name])
+        b = _cli_body(j) or {}
+        ok = rc == 0 and b.get("action") == verb
+        d = "rc=%s %s" % (rc, b)
+        if ok:
+            prc, pb = _cli_poll(b["job_id"])
+            ok = (pb or {}).get("state") == "exited" and (pb or {}).get("exit_code") == 0
+            d = "rc=0 job state=%s exit=%s" % ((pb or {}).get("state"), (pb or {}).get("exit_code"))
+        t.add("cli", "container-" + verb, ok, d)
+    rc, j = _cli(["container-delete", name])
+    t.add("cli", "container-delete", rc == 0 and (_cli_body(j) or {}).get("removed") is True,
+          "rc=%s %s" % (rc, _cli_body(j)))
+    rc, j = _cli(["container-recreate", TARGET])
+    t.add("cli", "container-recreate", rc == 1 and (j or {}).get("status") == 403
+          and _cli_err(j) == "not_compose_service", "rc=%s %s %s" % (rc, (j or {}).get("status"), _cli_err(j)))
+    rc, j = _cli(["self-update", "evil.example/not-allowed:1"])
+    t.add("cli", "self-update", rc == 1 and (j or {}).get("status") == 400 and _cli_err(j) == "image_not_allowed",
+          "rc=%s %s %s" % (rc, (j or {}).get("status"), _cli_err(j)))
+    p = subprocess.run([sys.executable, "/opt/client/dockerctl", "self-restart", "--help"],
+                       capture_output=True, text=True, timeout=30)
+    out("$ dockerctl self-restart --help\n  rc=%s %s" % (p.returncode, p.stdout.strip().replace("\n", " | ")))
+    t.add("cli", "self-restart", p.returncode == 0 and "self-restart" in p.stdout,
+          "--help rc=%s (NOT called; scenario 14 covers it)" % p.returncode)
+
+
+def _s03_idempotency(m):
+    """(a) replay, (b) conflict, (c) https without a CA -> no_ca, zero requests."""
+    res = {}
+    key = "e2e03-idem-" + secrets.token_hex(6)
+    body = {"container": TARGET, "argv": ["echo", "idem03"], "timeout_s": 20}
+    out("-- (a) two identical POST /v1/exec with Idempotency-Key %s" % key)
+    s1, b1 = req("POST", "/v1/exec", body, headers={"Idempotency-Key": key})
+    h1 = LAST_HEADERS.get("idempotent-replay")
+    s2, b2 = req("POST", "/v1/exec", body, headers={"Idempotency-Key": key})
+    h2 = LAST_HEADERS.get("idempotent-replay")
+    js, jb = req("GET", "/v1/jobs")
+    j1 = (b1 or {}).get("job_id") if isinstance(b1, dict) else None
+    j2 = (b2 or {}).get("job_id") if isinstance(b2, dict) else None
+    rows = [x for x in ((jb or {}).get("jobs") or []) if x.get("job_id") == j1] if isinstance(jb, dict) else []
+    ok_a = s1 == 202 and s2 == 202 and j1 and j1 == j2 and h1 is None and h2 == "true" and len(rows) <= 1
+    res["a_exec"] = (ok_a, "exec x2 -> %s/%s job_id %s==%s replay-header first=%s second=%s; /v1/jobs rows for it=%d" % (
+        s1, s2, j1, j2, h1, h2, len(rows)))
+    if j1:
+        poll_job(j1)
+    out("-- (a') two identical POST /v1/run (sleeper, alive ~30 s) with one key: /v1/jobs must list ONE run job")
+    rkey = "e2e03-idem-run-" + secrets.token_hex(6)
+    rbody = {"image": SLEEPER_IMAGE, "argv": ["echo", "x"], "ttl_s": 40}
+    r1, rb1 = req("POST", "/v1/run", rbody, headers={"Idempotency-Key": rkey})
+    rh1 = LAST_HEADERS.get("idempotent-replay")
+    r2, rb2 = req("POST", "/v1/run", rbody, headers={"Idempotency-Key": rkey})
+    rh2 = LAST_HEADERS.get("idempotent-replay")
+    js, jb = req("GET", "/v1/jobs")
+    rj1 = (rb1 or {}).get("job_id") if isinstance(rb1, dict) else None
+    rj2 = (rb2 or {}).get("job_id") if isinstance(rb2, dict) else None
+    runs = [x for x in ((jb or {}).get("jobs") or []) if x.get("kind") == "run"] if isinstance(jb, dict) else []
+    mine = [x for x in runs if x.get("job_id") == rj1]
+    ok_a2 = r1 == 202 and r2 == 202 and rj1 and rj1 == rj2 and rh1 is None and rh2 == "true" \
+        and len(mine) == 1 and len(runs) == 1 and (rb1 or {}).get("container") == (rb2 or {}).get("container")
+    res["a_run"] = (ok_a2, "run x2 -> %s/%s job_id %s==%s container=%s replay-header=%s/%s; live run jobs=%d (this one=%d)" % (
+        r1, r2, rj1, rj2, (rb1 or {}).get("container") if isinstance(rb1, dict) else None, rh1, rh2,
+        len(runs), len(mine)))
+    if rj1:
+        save("idem_run_job", rj1)
+        save("idem_run_container", (rb1 or {}).get("container"))
+        out("-- cancel the replayed run job (removes its container):")
+        req("DELETE", "/v1/exec/%s" % rj1)
+    out("-- (b) same key %s, different argv -> 409 idempotency_conflict" % key)
+    s3, b3 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["echo", "idem03-other"], "timeout_s": 20},
+                 headers={"Idempotency-Key": key})
+    res["b_conflict"] = (s3 == 409 and _code(b3) == "idempotency_conflict",
+                         "same key, other argv -> %s %s reason=%s" % (
+                             s3, _code(b3), ((b3 or {}).get("error") or {}).get("fields") if isinstance(b3, dict) else b3))
+    out("-- (c) https base URL, no CA anywhere (empty secrets_dir, ca_file unset, DEFAULT_SECRETS_CA_PATH patched missing)")
+    import tempfile
+    calls = []
+    real_urlopen = m.urllib.request.urlopen
+    saved_default = m.DEFAULT_SECRETS_CA_PATH
+
+    def counting(*a, **kw):
+        calls.append(a[0] if a else None)
+        return real_urlopen(*a, **kw)
+
+    with tempfile.TemporaryDirectory() as empty:
+        m.DEFAULT_SECRETS_CA_PATH = os.path.join(empty, "missing-ca.crt")
+        m.urllib.request.urlopen = counting
+        try:
+            nc = m.DockerCtlClient(BASE, secrets_dir=empty, token="0" * 64)
+            r_h = nc.health()
+            r_x = nc.exec(["echo", "x"], container=TARGET)
+        finally:
+            m.urllib.request.urlopen = real_urlopen
+            m.DEFAULT_SECRETS_CA_PATH = saved_default
+    out("   health -> %r error=%s" % (r_h, r_h.error))
+    out("   exec   -> %r error=%s" % (r_x, r_x.error))
+    res["c_no_ca"] = (_ecode(r_h) == "no_ca" and _ecode(r_x) == "no_ca" and r_h.attempts == 0
+                      and r_x.attempts == 0 and r_h.status is None and len(calls) == 0,
+                      "health/exec -> %s/%s attempts=%d/%d urlopen calls=%d" % (
+                          _ecode(r_h), _ecode(r_x), r_h.attempts, r_x.attempts, len(calls)))
+    return res
+
+
+def s03_client():
+    header("03 EVERY client method (python DockerCtlClient) + EVERY CLI subcommand + idempotency + CA fail-closed")
+    t = _Tally()
+    out("-- PYTHON CLIENT")
+    _c, m = _s03_python(t)
+    out("")
+    out("-- CLI (client/dockerctl, DOCKERCTL_SECRETS_DIR=/run/secrets/dockerctl)")
+    _s03_cli(t)
+    out("")
+    idem = _s03_idempotency(m)
+    out("")
+    out("-- per-method status (%d calls):" % len(t.rows))
+    for surface, meth, ok, detail in t.rows:
+        out("   %-4s %-20s %s" % (surface, meth, "PASS" if ok else "FAIL"))
+    for k, (ok, ev) in sorted(idem.items()):
+        out("   idem %-20s %s  %s" % (k, "PASS" if ok else "FAIL", ev))
+        verdict("03-idem-%s" % k, ok, ev)
+    py = sorted({mm for s_, mm, _, _ in t.rows if s_ == "py"})
+    cli = sorted({mm for s_, mm, _, _ in t.rows if s_ == "cli"})
+    bad = t.failed()
+    verdict("03", not bad, "%d python methods + %d CLI subcommands exercised, failures=%s" % (
+        len(py), len(cli), bad or "none"))
+
+
+def s03b_pydantic_ai():
+    """pydantic-ai adapter against the REAL daemon. Phase 1 ends with
+    DeferredToolRequests (remove_container on the victim is confirm-gated);
+    the HOST approves (run_e2e.sh), signalled via <shared>/pai_approved;
+    phase 2 resumes in this same process."""
+    header("03b pydantic-ai DockerCtl capability (FunctionModel) against the real daemon")
+    from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+    import pydantic_ai
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.models.function import FunctionModel
+    m = _client_mod()
+    from pydantic_ai_dockerctl import DockerCtl
+    out("pydantic_ai %s" % getattr(pydantic_ai, "__version__", "?"))
+    victim = os.environ.get("E2E_VICTIM", "dctl-e2e-victim")
+    sbx = "dockerctl-sbx-pai03b"
+    client = m.DockerCtlClient(BASE, secrets_dir="/run/secrets/dockerctl")
+
+    def dump(messages, start=0):
+        for msg in messages[start:]:
+            for p in getattr(msg, "parts", []):
+                if isinstance(p, ToolCallPart):
+                    out("   tool-call   %s id=%s args=%s" % (p.tool_name, p.tool_call_id, scrub(p.args)))
+                elif isinstance(p, ToolReturnPart):
+                    out("   tool-return %s id=%s -> %s" % (p.tool_name, p.tool_call_id, scrub(p.content)[:700]))
+                elif isinstance(p, TextPart):
+                    out("   text        %s" % scrub(p.content)[:300])
+
+    def returns(messages):
+        return {p.tool_call_id: p.content for msg in messages for p in getattr(msg, "parts", [])
+                if isinstance(p, ToolReturnPart)}
+
+    # (i) read-only tools
+    def model_i(messages, info):
+        if not returns(messages):
+            return ModelResponse(parts=[ToolCallPart("docker_health", {}, tool_call_id="e2e03b-health"),
+                                        ToolCallPart("list_containers", {}, tool_call_id="e2e03b-list")])
+        return ModelResponse(parts=[TextPart("read-only checks done")])
+
+    agent_i = Agent(FunctionModel(model_i), output_type=[str, DeferredToolRequests],
+                    capabilities=[DockerCtl(client)])
+    out("-- (i) docker_health + list_containers")
+    r_i = agent_i.run_sync("check the daemon")
+    dump(r_i.all_messages())
+    ret = returns(r_i.all_messages())
+    h, lst = ret.get("e2e03b-health") or {}, ret.get("e2e03b-list") or {}
+    names = [x.get("name") for x in ((lst.get("body") or {}).get("containers") or [])] if isinstance(lst, dict) else []
+    ok_i = isinstance(h, dict) and h.get("ok") is True and isinstance(lst, dict) and lst.get("ok") is True \
+        and victim in names
+    verdict("03b-i", ok_i, "docker_health ok=%s; list_containers ok=%s (%d containers, victim listed=%s); output=%r" % (
+        (h or {}).get("ok"), (lst or {}).get("ok"), len(names), victim in names, r_i.output))
+
+    # (ii) sandbox + gated removal of the victim + sandbox cleanup
+    def model_ii(messages, info):
+        rr = returns(messages)
+        if "e2e03b-sbx" not in rr:
+            return ModelResponse(parts=[ToolCallPart(
+                "create_sandbox", {"image": SLEEPER_IMAGE, "argv": ["echo", "x"], "name_suffix": "pai03b"},
+                tool_call_id="e2e03b-sbx")])
+        if "e2e03b-victim" not in rr:
+            return ModelResponse(parts=[ToolCallPart("remove_container", {"name": victim},
+                                                     tool_call_id="e2e03b-victim")])
+        if "e2e03b-sbxrm" not in rr:
+            return ModelResponse(parts=[ToolCallPart("remove_container", {"name": sbx},
+                                                     tool_call_id="e2e03b-sbxrm")])
+        return ModelResponse(parts=[TextPart("victim removed after host approval; sandbox cleaned up")])
+
+    agent_ii = Agent(FunctionModel(model_ii), output_type=[str, DeferredToolRequests],
+                     capabilities=[DockerCtl(client)])
+    out("-- (ii) phase 1: create_sandbox, then remove_container(%s) (confirm-gated)" % victim)
+    r1 = agent_ii.run_sync("make a sandbox, then remove %s" % victim)
+    msgs1 = r1.all_messages()
+    dump(msgs1)
+    reqs = r1.output
+    sbx_ret = returns(msgs1).get("e2e03b-sbx") or {}
+    meta = (getattr(reqs, "metadata", None) or {}).get("e2e03b-victim") or {}
+    intent = meta.get("intent_id")
+    approvals = [c.tool_call_id for c in (getattr(reqs, "approvals", None) or [])]
+    out("   output type=%s approvals=%s metadata=%s" % (type(reqs).__name__, approvals, meta))
+    ok_p1 = isinstance(reqs, DeferredToolRequests) and approvals == ["e2e03b-victim"] and bool(intent) \
+        and meta.get("op") == "containers.delete" and "dockerctl-confirm approve %s" % intent == meta.get("approve_command") \
+        and isinstance(sbx_ret, dict) and (sbx_ret.get("body") or {}).get("container") == sbx
+    verdict("03b-phase1", ok_p1, "sandbox=%s; run ended with %s approvals=%s intent=%s op=%s" % (
+        (sbx_ret.get("body") or {}).get("container") if isinstance(sbx_ret, dict) else sbx_ret,
+        type(reqs).__name__, approvals, intent, meta.get("op")))
+    if not intent:
+        save("pai_intent", "NONE")
+        return
+    save("pai_intent", intent)
+    out("-- waiting for the HOST to approve %s (signal file %s/pai_approved)" % (intent, SHARED))
+    flag = os.path.join(SHARED, "pai_approved")
+    end = time.monotonic() + 180
+    while time.monotonic() < end and not os.path.exists(flag):
+        time.sleep(0.5)
+    if not os.path.exists(flag):
+        verdict("03b", False, "host never signalled approval")
+        return
+    out("-- (ii) phase 2: resume with DeferredToolResults(approvals={e2e03b-victim: True}, metadata=requests.metadata)")
+    r2 = agent_ii.run_sync(message_history=msgs1, deferred_tool_results=DeferredToolResults(
+        approvals={"e2e03b-victim": True}, metadata=reqs.metadata))
+    msgs2 = r2.all_messages()
+    dump(msgs2, start=len(msgs1))
+    rr = returns(msgs2)
+    vr, sr = rr.get("e2e03b-victim") or {}, rr.get("e2e03b-sbxrm") or {}
+    ok_v = isinstance(vr, dict) and vr.get("ok") is True and (vr.get("body") or {}).get("removed") is True
+    ok_s = isinstance(sr, dict) and sr.get("ok") is True and (sr.get("body") or {}).get("removed") is True
+    calls = [p.tool_name for msg in msgs2 for p in getattr(msg, "parts", []) if isinstance(p, ToolCallPart)]
+    verdict("03b", ok_v and ok_s and isinstance(r2.output, str) and calls.count("remove_container") == 2,
+            "resumed: remove_container(%s) -> ok=%s body=%s; remove_container(%s) (owned) -> ok=%s body=%s; "
+            "tool calls=%s; output=%r" % (victim, vr.get("ok") if isinstance(vr, dict) else vr,
+                                          vr.get("body") if isinstance(vr, dict) else None, sbx,
+                                          sr.get("ok") if isinstance(sr, dict) else sr,
+                                          sr.get("body") if isinstance(sr, dict) else None, calls, r2.output))
 
 
 def s04_exec():
@@ -842,6 +1308,7 @@ SCENARIOS = {
     "01": s01_health_version,
     "02": s02_bad_token,
     "03": s03_client,
+    "03b": s03b_pydantic_ai,
     "04": s04_exec,
     "05": s05_logs,
     "06a": s06a_run,
