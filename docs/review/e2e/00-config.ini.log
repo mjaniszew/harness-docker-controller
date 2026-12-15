@@ -1,9 +1,9 @@
 [server]
 listen_port = 18443
 allow_loopback = false
-state_dir = /private/tmp/dctl-e2e.EPNZkP/state
-cert_file = /private/tmp/dctl-e2e.EPNZkP/certs/server.crt
-key_file = /private/tmp/dctl-e2e.EPNZkP/certs/server.key
+state_dir = /private/tmp/dctl-e2e.Pz1auM/state
+cert_file = /private/tmp/dctl-e2e.Pz1auM/certs/server.crt
+key_file = /private/tmp/dctl-e2e.Pz1auM/certs/server.key
 
 [networks]
 accept_from = bob-harness-network
@@ -12,7 +12,7 @@ cache_refresh_s = 2
 refresh_on_miss = true
 
 [auth]
-keys = 4d7639...(redacted)
+keys = 365f20...(redacted)
 boot_fail_closed = true
 
 [limits]
@@ -28,11 +28,15 @@ run_ttl_cap_s = 120
 target = ^dctl-e2e-(target|outsider)$
 
 [compose]
-pinned_project_dir = /private/tmp/dctl-e2e.EPNZkP/dctl-e2e-harness
+pinned_project_dir = /private/tmp/dctl-e2e.Pz1auM/dctl-e2e-harness
 compose_files = compose.yaml
+; task 07: the harness bind-mounts its client/secrets/shared dirs from TMP
+bind_allow = /private/tmp/dctl-e2e.Pz1auM
 
 [images]
+; task 07: compose service images are checked too (harness = python:3.13-slim)
 allow = dctl-e2e-alpine
+        python
 
 [argv_rules]
 exact = echo hi

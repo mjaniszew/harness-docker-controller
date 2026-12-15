@@ -157,3 +157,45 @@ Intentionally changed tests:
 Docs: RUNBOOK section O (error vocabulary, new keys, boot guard), OVERVIEW repo layout and test tiers, example ini keys.
 
 Decision: instead of the task's `--contract` flag plus loopback, production has **no** contract mode at all. Contract mode exists only in the test launcher.
+
+## Task 07: compose model validation and argv policy (RV-03, RV-21), 2026-12-15
+
+Production code changed:
+- `dockerctl/executor.py`: `compose_config()` runs `compose … config --format json` through the recorded seam (30 s). Errors never carry stderr.
+- `dockerctl/miniyaml.py` (new): a stdlib YAML-subset parser that fails closed, used for the local/test model path and the contract fake.
+- `dockerctl/compose_scope.py`
+  - `ComposeScopeError(fields)`.
+  - `normalize_local_model`, `validate_compose_model` (reusable for task 03), `model_digest`, `model_summary`, `path_is_forbidden`.
+  - The classifier gains `digest_approved`.
+- `dockerctl/api_compose_confirm.py`
+  - Pipeline: input checks → image ref → resolved-model validation → gate → execute.
+  - Refused models create no intent.
+  - `up`/`build` are gated by the digest stored in `<state_dir>/compose/approved.json` (written after a successful gated up/build).
+  - The payload carries `model_digest` and a service/image summary.
+  - The local reader uses `miniyaml` and keeps the full document.
+- `dockerctl/config.py`
+  - argv policy: basename + wrapper deny, default deny, metachar ban on argv[0] only.
+  - `[compose] bind_allow`, with forbidden-path rejection.
+
+Tests:
+- RV-03 rewritten: 17 escalation cases with `fields.key`, plus pass cases, the digest gate, token↔digest binding, the resolved path, the stderr withhold, and miniyaml.
+- RV-21 extended: wrappers, default deny, argv[0]-only metachars, `bind_allow`.
+- Intentionally changed:
+  - `test_argv_rules` row 4
+  - explicit argv rules in unit tests (default deny)
+  - M8 controls use `restart` with a compliant fixture
+  - blocker1 pre-approves the digest
+  - M7/M10 and the contract confirm tests take the intent from the gated compose call
+  - the contract build test approves first
+  - the RV-25 executor serves `compose config`
+  - `tests/fakes.FakeNetRunner` emulates `compose config`
+
+E2E: `bind_allow = <TMP>` and `[images] allow += python` in the e2e config; scenario 09 extended; new 11a/11b.
+
+Docs: RUNBOOK §I rewritten (rules table, `bind_allow`, the digest gate, the argv policy), OVERVIEW compose bullet, example ini (`bind_allow`, argv notes).
+
+Operator-facing changes:
+- argv is default-deny, so `[argv_rules]` is required.
+- The first `up` after install needs one host approval.
+- Compose networks must be declared `external`.
+- Binds must be in `bind_allow`.

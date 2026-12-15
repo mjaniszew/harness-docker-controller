@@ -23,6 +23,12 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
   optional operable `network`, `[run]` resource/security limits, owned
   `dockerctl-run-*` containers reachable by logs/exec while alive; RUNBOOK
   section N), TTL caps, in-flight job registry.
+- **Compose scope**: every `/v1/compose` call validates the resolved compose
+  model (`docker compose config`): no privileged/caps/devices/ports/host
+  namespaces, only external operable networks, binds only under
+  `[compose] bind_allow`; `up`/`build` need host approval whenever the model
+  digest changes (RUNBOOK section I). Exec/run argv is default-deny with shell
+  and wrapper bans by basename.
 - **Confirm gate**: host-side intent store with one-time 10-min tokens
   bound to op+payload+owner (dockerctl/gate.py). Approval is host-only via
   `dockerctl-confirm` (confirm_helper.py), which writes the store directly;

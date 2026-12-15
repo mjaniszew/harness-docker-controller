@@ -162,13 +162,64 @@ Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
 file list was never delivered; audit rotation currently relies on host
 logrotate configuration by the operator. See P4-summary.md.
 
-### I. Compose image allowlist note (P3 minor 1)
+### I. Compose model rules and approval (task 07; P3 minor 1)
 
-Operators must allowlist the FULL repo-with-registry string such as
-registry.local/bob-the-agent:tag, never the bare image name - the compose
-surface validates image refs against the [images] allow list including
-registry prefix and explicit non-latest tag. An entry like 'bob-the-agent'
-does NOT authorize 'registry.local/bob-the-agent:v1'.
+Every `/v1/compose` action validates the **whole compose model** before any
+approval intent is created and before anything runs. In production the model
+is the one `docker compose --project-directory <pinned> -f <file> config
+--format json` resolves, so include, extends, `${VAR}` interpolation and
+anchors are all applied. If resolving fails, the call returns
+`400 compose_file_unreadable`. The compose stderr is **withheld**, because it
+can quote host file content. Check the file on the host with the same command.
+
+Refused with `403 scope_denied` (`fields.service` and `fields.key` name the
+culprit):
+
+| Key | Rule |
+|---|---|
+| `privileged`, `cap_add`, `devices`, `device_cgroup_rules`, `volumes_from`, `ports` | must be absent/empty |
+| `pid`, `uts`, `cgroup`, `cgroup_parent`, `userns_mode`, `network_mode` | must be unset |
+| `ipc` | unset, `private` or `shareable` |
+| `security_opt` | only `no-new-privileges[:true]` |
+| `build` | no `privileged`, `network`, `entitlements`/`allow` |
+| `networks` | every service joins at least one network, and each must be declared `external: true` with an effective name in `[networks] operable`. The implicit `<project>_default` network is therefore refused |
+| `volumes` (bind) | the source (symlinks resolved) must lie under a `[compose] bind_allow` entry. Entries are relative to the pinned dir (`./data`) or absolute. `docker.sock`, `/`, `/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `/run`, `/var/run` and `/var/lib/docker` are never allowed, and the config loader rejects such `bind_allow` entries. Named volumes and tmpfs are fine |
+| top-level `volumes` | no `driver_opts`/non-local driver (host bind via volume options) |
+| top-level `secrets`/`configs` | `file:` must lie under `bind_allow` |
+| `include`, `extends` | refused only when validated locally (no executor); resolved away in production |
+
+Service images must pass the image allowlist (`[images] allow` + explicit,
+non-`latest` tag), or the call fails with `400 image_not_allowed`. Operators
+must allowlist the FULL repo-with-registry string, for example
+`registry.local/bob-the-agent`. An entry `bob-the-agent` does NOT authorize
+`registry.local/bob-the-agent:v1`. Build-only services (no `image`) are
+allowed.
+
+Approval (digest gate):
+- `down`, and `up` with a body `image` (deploy), always need host approval.
+- `up` and `build` need host approval **whenever the resolved model's
+  sha256 digest differs from the last approved one**
+  (`<state_dir>/compose/approved.json`). The first `up` after install
+  therefore needs one approval. An unchanged model afterwards does not, and
+  any edit to the compose file needs approval again.
+- `restart` and `logs` never need approval, but the model must still validate.
+- The intent payload shows the `model_digest` and a service → image summary
+  (`dockerctl-confirm list`). The token is bound to that digest, so if the
+  file changes between approval and use, the token is refused
+  (`confirm_expired`).
+
+### Argv policy for `/v1/exec` and `/v1/run` (task 07)
+
+- **Default deny:** without `[argv_rules]` every command is refused
+  (`400 argv_not_allowed`). This is an operator-facing change, so ship an
+  explicit rule set (see the example ini).
+- **Always denied, by basename** (`/bin/sh` == `sh`), whatever the rules say:
+  - shells and `su`/`sudo`/`doas`
+  - the wrappers `env`, `busybox`, `nice`, `nohup`, `timeout`, `xargs`, `stdbuf`,
+    `setsid`, `chroot`, `unshare`, `nsenter`, `ionice`, `taskset`, `script`, `watch`
+- **Metacharacters** `; & | \` $ ( ) < >` and newline are refused in argv[0] only.
+  `docker exec` never invokes a shell, so later arguments are inert data:
+  `grep 'a|b' file` and `python -c 'print(1); print(2)'` are fine.
 
 ### J. M4 deviation (SelfUpdateDriver unwired)
 

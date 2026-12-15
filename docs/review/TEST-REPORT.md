@@ -210,3 +210,28 @@ GREEN (throwaway container):
 
 Real Docker e2e: all 19 results PASS (01–10, 06a–d, HOST 06/06d/07, 08/08b/08c). The production daemon logs
 `test_seams: false`. Cleanup is clean.
+
+## 8. Task 07: compose model validation and argv policy (2026-12-15)
+
+RED (`--runxfail`, before implementing): 13 failed.
+- RV-03 ×8: every escalating compose file was accepted (202).
+- RV-21 ×5: `/bin/sh`, `/usr/bin/bash`, `env sh`, `busybox sh` and `nice bash` all passed.
+
+The markers were then removed and DoD tests added, giving 43 failing tests in the RED commit.
+
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| `pytest tests`, no docker binary | 343 passed, 0 failed, 3 skipped, 33 xfailed |
+| same with a call-logging `docker` shim | 343 passed; **0 docker calls** |
+
+Real Docker e2e: all 21 results PASS.
+
+| # | Result |
+|---|---|
+| 07 | PASS. Self-restart with `docker compose config` validation in the loop; harness binds allowed via `[compose] bind_allow` |
+| 09 | PASS. Adds `/bin/sh -c id` and `env sh -c id`, both 400 `argv_not_allowed` |
+| 11a (new) | PASS. The host adds `privileged: true` to the pinned compose file; `up` gets 403 `scope_denied` `{service: harness, key: privileged}` |
+| 11b (new) | PASS. `up` of a never-approved model digest gets 403 `confirm_required` |
+| 08c | PASS. The host-approved `down` still executes, because the token is bound to the unchanged model digest |

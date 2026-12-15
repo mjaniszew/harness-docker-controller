@@ -204,9 +204,13 @@ target = ^dctl-e2e-(target|outsider)$
 [compose]
 pinned_project_dir = ${TMP}/${PROJECT}
 compose_files = compose.yaml
+; task 07: the harness bind-mounts its client/secrets/shared dirs from TMP
+bind_allow = ${TMP}
 
 [images]
+; task 07: compose service images are checked too (harness = python:3.13-slim)
 allow = dctl-e2e-alpine
+        python
 
 [argv_rules]
 exact = echo hi
@@ -406,6 +410,18 @@ sc 09-scope-denied 09
 F10="${LOG_DIR}/10-source-network-denied.log"
 echo "# scenario 10 run from container ${OUTSIDER} (network ${OTHER_NET}, ip $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${OUTSIDER}"))" >> "${F10}"
 docker exec "${OUTSIDER}" python /opt/e2e/scenarios.py 10 >> "${F10}" 2>&1 || echo "(scenario driver rc=$?)" >> "${F10}"
+
+# ---- 11 compose model validation (task 07): the host makes the pinned
+#      compose file hostile, the harness tries `up`; then restore + clean up
+F11="${LOG_DIR}/11-compose-model.log"
+CFILE="${TMP}/${PROJECT}/compose.yaml"
+cp "${CFILE}" "${CFILE}.orig"
+awk '{print} /^  harness:$/{print "    privileged: true"}' "${CFILE}.orig" > "${CFILE}"
+{ echo "# HOST: pinned compose.yaml now contains:"; grep -n "privileged" "${CFILE}"; } >> "${F11}"
+sc 11-compose-model 11a
+cp "${CFILE}.orig" "${CFILE}" && rm -f "${CFILE}.orig"
+echo "# HOST: compose.yaml restored" >> "${F11}"
+sc 11-compose-model 11b
 
 # ---- 08c LAST: HOST-side approval (dockerctl-confirm inside the daemon container,
 #      task 01: the only approval path), then the agent redeems + runs compose down

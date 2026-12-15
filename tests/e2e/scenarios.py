@@ -396,6 +396,9 @@ def s09_scope():
     s3, b3 = req("GET", "/v1/logs?container=%s&tail=1" % OUTSIDER)
     s4, b4 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["sh", "-c", "id"]})
     s5, b5 = req("POST", "/v1/exec", {"container": "dctl-e2e-target-ghost", "argv": ["echo", "x"]})
+    # task 07 (RV-21): shell by absolute path / via a wrapper is denied too
+    s6, b6 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["/bin/sh", "-c", "id"]})
+    s7, b7 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["env", "sh", "-c", "id"]})
 
     def code(b):
         return (b.get("error") or {}).get("code") if isinstance(b, dict) else b
@@ -404,9 +407,29 @@ def s09_scope():
         return ((b.get("error") or {}).get("fields") or {}).get("cause") if isinstance(b, dict) else None
 
     ok = (s1, code(b1)) == (403, "scope_denied") and (s2, code(b2)) == (403, "scope_denied") \
-        and s3 == 403 and (s4, code(b4)) == (400, "argv_not_allowed")
-    verdict("09", ok, "unlisted=%s %s/%s; off-network=%s %s/%s; logs off-network=%s %s; sh=%s %s; ghost=%s %s" % (
-        s1, code(b1), cause(b1), s2, code(b2), cause(b2), s3, code(b3), s4, code(b4), s5, code(b5)))
+        and s3 == 403 and (s4, code(b4)) == (400, "argv_not_allowed") \
+        and (s6, code(b6)) == (400, "argv_not_allowed") and (s7, code(b7)) == (400, "argv_not_allowed")
+    verdict("09", ok, "unlisted=%s %s/%s; off-network=%s %s/%s; logs off-network=%s %s; sh=%s %s; ghost=%s %s; "
+            "/bin/sh=%s %s; env sh=%s %s" % (
+                s1, code(b1), cause(b1), s2, code(b2), cause(b2), s3, code(b3), s4, code(b4), s5, code(b5),
+                s6, code(b6), s7, code(b7)))
+
+
+def s11a_compose_hostile_model():
+    header("11a compose up after the pinned compose file gained privileged: true (task 07)")
+    s, b = req("POST", "/v1/compose", {"action": "up"})
+    err = (b.get("error") or {}) if isinstance(b, dict) else {}
+    verdict("11a", s == 403 and err.get("code") == "scope_denied"
+            and (err.get("fields") or {}).get("key") == "privileged",
+            "compose up (privileged model) -> %s %s fields=%s" % (s, err.get("code"), err.get("fields")))
+
+
+def s11b_compose_up_needs_approval():
+    header("11b compose up of the clean, never-approved model -> host approval required (task 07)")
+    s, b = req("POST", "/v1/compose", {"action": "up"})
+    err = (b.get("error") or {}) if isinstance(b, dict) else {}
+    verdict("11b", s == 403 and err.get("code") == "confirm_required",
+            "compose up (unapproved model digest) -> %s %s" % (s, err.get("code")))
 
 
 def s10_outside():
@@ -454,6 +477,8 @@ SCENARIOS = {
     "08c": s08c_after_host_approval,
     "09": s09_scope,
     "10": s10_outside,
+    "11a": s11a_compose_hostile_model,
+    "11b": s11b_compose_up_needs_approval,
 }
 
 if __name__ == "__main__":

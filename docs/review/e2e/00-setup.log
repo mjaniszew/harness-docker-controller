@@ -1,10 +1,9 @@
-[14:51:10] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
-[14:51:11] docker server 29.4.3 / Docker Desktop
-[14:51:11] pulling docker:cli (will be removed at exit)
-[14:51:15] tmp=/private/tmp/dctl-e2e.EPNZkP
-[14:51:15] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
+[15:42:03] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
+[15:42:04] docker server 29.4.3 / Docker Desktop
+[15:42:04] tmp=/private/tmp/dctl-e2e.Pz1auM
+[15:42:05] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
 server.crt: OK
-[14:51:15] agent token generated (prefix 4d7639..., redacted)
+[15:42:05] agent token generated (prefix 365f20..., redacted)
  Container dctl-e2e-harness Creating 
  Container dctl-e2e-harness Created 
  Container dctl-e2e-harness Starting 
@@ -18,10 +17,10 @@ dctl-e2e-target     alpine:latest      Up Less than a second   bob-harness-netwo
 dctl-e2e-harness ip: bob-harness-network=172.21.0.3 
 dctl-e2e-target ip: bob-harness-network=172.21.0.2 
 dctl-e2e-outsider ip: dctl-e2e-other=172.22.0.2 
-{"ts":"2026-12-15T14:51:16.747762+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
-{"ts":"2026-12-15T14:51:16.813888+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
-{"ts":"2026-12-15T14:51:16.836094+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
-[14:51:17] daemon started; listeners per log above; base url https://172.21.0.1:18443
+{"ts":"2026-12-15T15:42:06.126316+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
+{"ts":"2026-12-15T15:42:06.189948+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
+{"ts":"2026-12-15T15:42:06.263212+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
+[15:42:06] daemon started; listeners per log above; base url https://172.21.0.1:18443
 daemon ready
-[14:51:54] scenarios complete
-[14:51:54] cleanup (script rc=0)
+[15:42:45] scenarios complete
+[15:42:45] cleanup (script rc=0)

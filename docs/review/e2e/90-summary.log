@@ -3,17 +3,19 @@ RESULT 02: PASS -- statuses=[401, 401, 401] code=unauthorized
 RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True
 RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; follow chunks=2 in 3.1s
-RESULT 06a: PASS -- run accepted status=202 body={'job_id': 'b334fcbc82b04084ad4f8122aa8fb84c', 'container_id': '257896bca9476229d978ff4acda9fa8b6e3c8e163aefb64246f1e922d10971f2', 'container': 'dockerctl-run-b334fcbc', 'network': 'bob-harness-network'}
-RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 370}
-RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 323}
+RESULT 06a: PASS -- run accepted status=202 body={'job_id': 'ee387e4da2ce4c10a3258ce406ecce0c', 'container_id': '95047dcdd9ebf94b3fb2cb504cee82b21b5b42548f8f34c9b9d15b749790e58b', 'container': 'dockerctl-run-ee387e4d', 'network': 'bob-harness-network'}
+RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 326}
+RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 336}
 RESULT 06d: PASS -- logs=200 alive=True; exec cat /etc/hostname ok=True; cancel=200 cancelled; captured stdout='alive'
-HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-f619b5a9 was removed
+HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-a7033a84 was removed
 HOST RESULT 06: PASS -- container was started (events: create start die destroy )
-RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '6facd07a53d9493c8bdc14d867e1da87'}
-HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T14:51:16.307947463Z -> 2026-12-15T14:51:48.60814413Z (same container id: yes)
+RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '85d2f37591ff4db3bd09513970645920'}
+HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T15:42:05.679565627Z -> 2026-12-15T15:42:38.388883254Z (same container id: yes)
 RESULT 07b: PASS -- compose job state=exited exit=0
 RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(agent token)=403 approval_not_allowed; token after attempt=403
 RESULT 08b: PASS -- compose down (no approval) -> 403 confirm_required
 RESULT 08c: PASS -- token after host approval=201; reissue=403; compose down with token=202
-RESULT 09: PASS -- unlisted=403 scope_denied/allowlist; off-network=403 scope_denied/membership; logs off-network=403 scope_denied; sh=400 argv_not_allowed; ghost=403 scope_denied
+RESULT 09: PASS -- unlisted=403 scope_denied/allowlist; off-network=403 scope_denied/membership; logs off-network=403 scope_denied; sh=400 argv_not_allowed; ghost=403 scope_denied; /bin/sh=400 argv_not_allowed; env sh=400 argv_not_allowed
 RESULT 10: PASS -- health=403 source_network_denied; version(valid token)=403 source_network_denied; exec=403 source_network_denied
+RESULT 11a: PASS -- compose up (privileged model) -> 403 scope_denied fields={'key': 'privileged', 'service': 'harness'}
+RESULT 11b: PASS -- compose up (unapproved model digest) -> 403 confirm_required

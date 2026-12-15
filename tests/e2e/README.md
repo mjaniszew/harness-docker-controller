@@ -76,6 +76,8 @@ confirmation token, which is a one-time token.
 | 08b | `/v1/compose down` again, still without host approval | 403 `confirm_required` |
 | 08c | last step: the host runs `docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list` / `approve <id> --state-dir <state>`. Then the agent redeems the token, asks for a second token, and runs compose down with the first | 201, 403 (one token per approval), 202, and the harness project is removed |
 | 09 | exec on an unlisted name, exec and logs on the off-network outsider, and an `sh -c` argv | 403 `scope_denied` (allowlist / membership), 400 `argv_not_allowed` |
+| 11a | the host adds `privileged: true` to the pinned compose file; the harness calls `/v1/compose up` | 403 `scope_denied`, `fields.key=privileged` (task 07) |
+| 11b | file restored; `/v1/compose up` of a model whose digest was never approved | 403 `confirm_required` (task 07 digest gate) |
 | 10 | requests from the outsider, which is on another bridge | 403 `source_network_denied`, before auth |
 
 dockerctl behaviour that departs from the expected result is recorded as a
