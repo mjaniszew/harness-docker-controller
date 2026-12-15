@@ -25,6 +25,46 @@ except ImportError:
     )
 
 
+# global options: (flag, type, env default, help). Accepted before AND after
+# the subcommand (agents write `dockerctl exec c --idempotency-key k -- ...`).
+_GLOBAL_OPTIONS = (
+    ("--base-url", str, "DOCKERCTL_BASE_URL",
+     "daemon base URL (default: env DOCKERCTL_BASE_URL, else "
+     "<secrets-dir>/base_url, else /run/secrets/dockerctl/base_url)"),
+    ("--token", str, "DOCKERCTL_TOKEN",
+     "explicit bearer token (default: env DOCKERCTL_TOKEN; when "
+     "omitted the secrets-dir token file applies; never logged)"),
+    ("--secrets-dir", str, "DOCKERCTL_SECRETS_DIR",
+     "secrets directory holding the token file (default: env "
+     "DOCKERCTL_SECRETS_DIR)"),
+    ("--ca-file", str, "DOCKERCTL_CA_FILE",
+     "CA bundle for TLS verification (default: env DOCKERCTL_CA_FILE)"),
+    ("--timeout-s", float, None, "per-attempt timeout in seconds (client default 10.0)"),
+    ("--max-retries", int, None, "bounded retry budget (client default 2)"),
+    ("--backoff-s", float, None, "base backoff seconds (client default 0.5)"),
+    ("--backoff-max-s", float, None, "backoff cap seconds (client default 8.0)"),
+    ("--per-request-timeout-s", float, None,
+     "optional per-request deadline override passed to request()"),
+    ("--idempotency-key", str, None,
+     "Idempotency-Key for mutating subcommands (default: a fresh key "
+     "per invocation; reuse one to make a retried call replay-safe)"),
+)
+
+
+def _add_global_options(parser, sub_level):
+    """On a subparser (sub_level): default SUPPRESS so an absent option never
+    clobbers the global value, and a flag the subcommand already defines
+    (exec --timeout-s = job timeout) keeps the subcommand's meaning."""
+    for flag, kind, env, helptext in _GLOBAL_OPTIONS:
+        if sub_level and flag in parser._option_string_actions:
+            continue
+        if sub_level:
+            default = argparse.SUPPRESS
+        else:
+            default = os.environ.get(env) if env else None
+        parser.add_argument(flag, type=kind, default=default, help=helptext)
+
+
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog="dockerctl",
@@ -32,39 +72,7 @@ def _build_parser():
                     "retries with backoff, one-absorbed 403 "
                     "source_network_denied after a recreate, degraded-mode "
                     "reporting for unreachable daemons).")
-    parser.add_argument(
-        "--base-url", default=os.environ.get("DOCKERCTL_BASE_URL"),
-        help="daemon base URL (default: env DOCKERCTL_BASE_URL)")
-    parser.add_argument(
-        "--token", default=os.environ.get("DOCKERCTL_TOKEN"),
-        help="explicit bearer token (default: env DOCKERCTL_TOKEN; when "
-             "omitted the secrets-dir token file applies; never logged)")
-    parser.add_argument(
-        "--secrets-dir", default=os.environ.get("DOCKERCTL_SECRETS_DIR"),
-        help="secrets directory holding the token file (default: env "
-             "DOCKERCTL_SECRETS_DIR)")
-    parser.add_argument(
-        "--ca-file", default=os.environ.get("DOCKERCTL_CA_FILE"),
-        help="CA bundle for TLS verification (default: env DOCKERCTL_CA_FILE)")
-    parser.add_argument(
-        "--timeout-s", type=float, default=None,
-        help="per-attempt timeout in seconds (client default 10.0)")
-    parser.add_argument(
-        "--max-retries", type=int, default=None,
-        help="bounded retry budget (client default 2)")
-    parser.add_argument(
-        "--backoff-s", type=float, default=None,
-        help="base backoff seconds (client default 0.5)")
-    parser.add_argument(
-        "--backoff-max-s", type=float, default=None,
-        help="backoff cap seconds (client default 8.0)")
-    parser.add_argument(
-        "--per-request-timeout-s", type=float, default=None,
-        help="optional per-request deadline override passed to request()")
-    parser.add_argument(
-        "--idempotency-key", default=None,
-        help="Idempotency-Key for mutating subcommands (default: a fresh key "
-             "per invocation; reuse one to make a retried call replay-safe)")
+    _add_global_options(parser, sub_level=False)
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
     for name, (helptext, positionals, options) in _SPEC.items():
         sub = subparsers.add_parser(name, help=helptext)
@@ -87,6 +95,12 @@ def _build_parser():
                                  help="JSON value")
             else:
                 sub.add_argument(flag, dest=opt, default=None)
+        # the same global options are accepted after the subcommand too
+        # (agents write `dockerctl exec c --idempotency-key k -- ...`); SUPPRESS
+        # keeps an absent sub-level option from clobbering the global value,
+        # and a subcommand's own option of the same name (exec --timeout-s)
+        # keeps its meaning
+        _add_global_options(sub, sub_level=True)
     return parser
 
 
