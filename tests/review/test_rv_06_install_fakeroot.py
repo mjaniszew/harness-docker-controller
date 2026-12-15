@@ -116,3 +116,23 @@ def test_dry_run_writes_nothing_under_fake_root(tmp_path):
     written = [str(p) for p in root.rglob("*") if p.is_file()] if root.exists() else []
     assert written == [], written
     assert "«masked»" in proc.stdout or "masked" in proc.stdout
+
+
+def test_ownership_keeps_ca_root_only_and_presets_daemon_writable_paths(tmp_path):
+    """With a root-owned 0750 state root (no StateDirectory), the installer
+    must keep ca/ root-only and pre-create what the daemon writes at the
+    top level (last-good.jsonl, the docker CLI config dir)."""
+    work, env, log = _setup(tmp_path)
+    proc = _install(work, env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    root = tmp_path / "root" / "var/lib/dockerctl"
+    assert (root / "last-good.jsonl").is_file() and _mode(root / "last-good.jsonl") == 0o640
+    assert (root / ".docker").is_dir() and _mode(root / ".docker") == 0o700
+    calls = [ln for ln in log.read_text().splitlines() if ln.startswith("chown ")]
+    joined = "\n".join(calls)
+    assert "root:root %s" % (root / "ca") in joined, joined
+    assert str(root / "ca/ca.key") in joined
+    for path in ("last-good.jsonl", ".docker", "audit", "confirm", "compose"):
+        assert any(c.startswith("chown") and "dockerctl:dockerctl" in c and str(root / path) in c
+                   for c in calls), (path, joined)
+    assert not any("dockerctl:" in c and str(root / "ca") in c for c in calls), joined

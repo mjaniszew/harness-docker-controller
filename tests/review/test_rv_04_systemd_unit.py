@@ -41,3 +41,13 @@ def test_unit_sets_writable_home_or_docker_config():
     assert targets, "neither HOME nor DOCKER_CONFIG is set in the unit: %r" % envs
     assert all(any(t == w or t.startswith(w.rstrip("/") + "/") for w in writable)
                for t in targets), (targets, writable)
+
+
+def test_unit_does_not_reown_the_state_dir():
+    """Task 05 systemd-proof finding: StateDirectory= makes systemd chown
+    /var/lib/dockerctl recursively to the daemon user (and 0755) on every
+    start - handing the CA private key to the network-facing user. The
+    installer owns the layout; the unit only grants ReadWritePaths."""
+    d = _directives()
+    assert "StateDirectory" not in d and "StateDirectoryMode" not in d, d
+    assert "/var/lib/dockerctl" in " ".join(d.get("ReadWritePaths", []))
