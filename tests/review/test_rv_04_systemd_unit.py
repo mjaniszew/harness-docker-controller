@@ -8,10 +8,6 @@ import pytest
 
 from _rv_helpers import REPO_ROOT
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-04: unit blocks AF_UNIX / HOME read-only -> docs/tasks/05-packaging-install-watchdog.md",
-)
 
 UNIT = REPO_ROOT / "packaging" / "dockerctl.service.template"
 
@@ -27,13 +23,11 @@ def _directives():
     return out
 
 
-@XF
 def test_unit_allows_af_unix_for_docker_socket():
     families = " ".join(_directives().get("RestrictAddressFamilies", [])).split()
     assert "AF_UNIX" in families, families
 
 
-@XF
 def test_unit_sets_writable_home_or_docker_config():
     d = _directives()
     writable = " ".join(d.get("ReadWritePaths", [])).split()

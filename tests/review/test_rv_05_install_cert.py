@@ -9,13 +9,8 @@ import pytest
 
 from _install_harness import GATEWAYS, run_install_dry
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-05: install.sh cert provisioning broken -> docs/tasks/05-packaging-install-watchdog.md",
-)
 
 
-@XF
 def test_san_lists_every_gateway(tmp_path):
     proc, _calls, tmp_files = run_install_dry(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -24,7 +19,6 @@ def test_san_lists_every_gateway(tmp_path):
     assert expected in seen, "SAN list lost a gateway; output:\n%s\nfiles:%r" % (proc.stdout, tmp_files)
 
 
-@XF
 def test_dry_run_writes_no_polluted_ext_file(tmp_path):
     proc, _calls, tmp_files = run_install_dry(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -32,7 +26,6 @@ def test_dry_run_writes_no_polluted_ext_file(tmp_path):
     assert not polluted, "dry-run wrote ext file content (log line captured): %r" % polluted
 
 
-@XF
 def test_server_key_generated_without_passphrase(tmp_path):
     proc, _calls, _tmp = run_install_dry(tmp_path)
     lines = [ln for ln in proc.stdout.splitlines()
