@@ -76,31 +76,52 @@ The hardened client absorbs this single 403 automatically (exactly one extra
 attempt); a persistent source_network_denied stays surfaced with structured
 guidance.
 
-### D. Self-update runbook (SS8.6; P3fix major 6 fail-closed)
+### D. Self-update runbook (task 03; fail-closed health gate)
 
-Sequence:
+**Trigger:** the agent calls `POST /v1/self/update {"image": "<repo>:<tag>"}`.
+- **Who may call it:** only a caller whose container is the `[compose] agent_service`
+  service of the pinned project. The caller is resolved from its peer IP.
+- **What is checked:** the image passes `[images] allow` (explicit tag, no
+  `latest`). The compose model *with* the deploy override is validated
+  (section I).
+- **Approval:** always needs host approval. The response is `403 confirm_required`,
+  then the operator runs `dockerctl-confirm approve <id>`, then the agent
+  redeems the token. The `self-update` job then runs inside the daemon and
+  survives the caller being recreated.
 
-1. record-last-good (tag + digest to the daemon-written JSONL state file
-   under /var/lib/dockerctl)
-2. staged recreate
-3. health-gated cutover (compose healthcheck start_period 120 s)
-4. rollback on ANY unhealthy/uncertain cutover verdict: fail-closed (if the
-   post-recreate health verdict cannot be confirmed, the driver rolls back -
-   never stays on an unverifiable state)
-5. rollback `docker compose up -d` pinned to the recorded last-good
-   tag+digest; rollback failure raises an error rather than reporting
-   success.
+Protocol (`dockerctl/selfupdate.py`, every docker call recorded):
 
-Incident inspection: the JSONL state file records each transition; digests
-are verified via docker image inspect before rollback; if the recorded tag
-was overwritten, roll back to the recorded digest when the image is still
-present, otherwise re-pin the recorded latest and alert.
+1. Read the **running** image of the agent container
+   (`inspect -f {{.Config.Image}}`), then `docker tag <running> <repo>:last-good`.
+2. Append to `<state_dir>/last-good.jsonl`: `{"inflight": true}`, then
+   `{"tag": <running>, "digest": <image id>, "ts", "event": "update-started"}`.
+3. If the new image isn't present locally, `docker pull <image>`.
+4. Write `<state_dir>/compose/override-<sanitized image>.yaml` (0640) pinning
+   the agent service to the new image. Then
+   `docker compose … -f <override> up -d --no-deps --force-recreate <service>`.
+5. Poll the health with
+   `inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'`
+   every 2 s, up to `[compose] health_timeout_s` (default 180):
+   - `starting` keeps polling.
+   - `healthy` means done (`event: update-done`; job exit 0).
+   - `unhealthy`, `none` (no healthcheck) or a deadline means a **fail-closed
+     rollback**: an override pinning `<repo>:last-good`, then `up`, then poll
+     again (`event: rollback`; job exit 1). A failed rollback `up`, or an
+     unhealthy rollback, makes the job exit 2 and leaves the watchdog as the
+     backstop.
+6. `{"inflight": false}` is always appended at the end.
 
-Supervised drill (user-run): deliberately failing healthcheck -> automatic
-rollback to last-good -> stack survives (no-brick proof).
+The agent service **must define a compose healthcheck**. Without one, every
+update rolls back (`none` = unverifiable). Progress lines (`health: starting`,
+`update-done`, `rollback`) appear in `GET /v1/exec/{job_id}/stream`.
 
-Invocation status: deploy is /v1/compose (confirm-gated, compose-layer image
-validation); see section J for the unwired SelfUpdateDriver note.
+`last-good.jsonl` is a stable, append-only format that the watchdog (task 05)
+consumes. The last record with a `tag` is the current last-good image. The
+last `inflight` record says whether an update is running.
+
+Supervised drill: deploy an image whose healthcheck fails. The driver
+rolls back to `<repo>:last-good` automatically, and the stack survives. The
+e2e harness runs this drill on every run (`tests/e2e`, scenario 16).
 
 ### E. Watchdog incident runbook (SS8.7)
 
@@ -221,16 +242,10 @@ Approval (digest gate):
   `docker exec` never invokes a shell, so later arguments are inert data:
   `grep 'a|b' file` and `python -c 'print(1); print(2)'` are fine.
 
-### J. M4 deviation (SelfUpdateDriver unwired)
+### J. SelfUpdateDriver wiring (resolved in task 03)
 
-SelfUpdateDriver is implemented and tested on the host side
-(dockerctl/selfupdate.py) but intentionally UNWIRED from the running daemon
-(deviation documented in the module docstring and config/dockerctl.example.ini).
-Do not expect a daemon config knob that triggers self-update; the supervised
-drill remains the operator-run path. Quoted from the module docstring:
-
-"Wiring it behind a daemon route is deferred to P4 pending plan sign-off -
-this note is the deviation record required by the review."
+The former M4 deviation (driver unwired) is resolved: `POST /v1/self/update`
+runs the fixed driver as a daemon job (section D).
 
 ### K. Hermes tool usage
 
@@ -410,4 +425,22 @@ is set. The production daemon has no contract or test mode. Contract tests run
 the same `Daemon` through `tests/contract/contract_daemon.py`, which injects
 the fakes from `tests/fakes.py` explicitly. There is no peer-override header,
 no compose-directory override, and no hardcoded image allow in production.
+
+### P. Container lifecycle routes (task 03)
+
+**Target rule** for every named route: the container is on a `[networks]
+operable` network **and** either matches a `[containers]` pattern or carries
+`dockerctl.owner=dockerctl` (an owned `dockerctl-run-*`/`dockerctl-sbx-*`).
+Membership is re-checked inside the executor seam right before acting.
+
+| Route | Behaviour |
+|---|---|
+| `GET /v1/containers` | `{containers: [{name, id, image, state, owned, network}]}`, in-scope only |
+| `GET /v1/containers/{name}` | `{name, id, image, state, health, networks, owned, compose_project, compose_service}` |
+| `POST /v1/containers` | sandbox: `{image, argv?, env?, workdir?, network?, name_suffix?}` → `201 {container: dockerctl-sbx-<suffix>, container_id, network}`. Created **and started** with the `[run]` limits, `--cap-drop ALL`, `no-new-privileges`, owner + `dockerctl.kind=sandbox` labels, and a network alias. There is no TTL; the agent removes it |
+| `POST /v1/containers/{name}/start` \| `stop` \| `restart` | supervised job → `202 {job_id, container, action}`. Non-owned targets are charged to the control rate bucket |
+| `DELETE /v1/containers/{name}` | owned → `200 {removed: true}`. A `[containers]` match → `403 confirm_required` (op `containers.delete`), then retry with `confirmation_token` |
+| `POST /v1/containers/{name}/recreate {image?}` | only for services of the pinned compose project; otherwise `403 not_compose_service`. Runs the compose pipeline (`up -d --no-deps --force-recreate <service>`) with the same model validation and digest/image gate as section I |
+| `POST /v1/self/restart` | restarts the **caller**, resolved from its peer IP (`403 self_target_required` otherwise). Returns `202 {job_id, container, restarting: true}`. `docker restart -t 10` runs about 1 s later, so the response is delivered first. The client then polls `/health`, absorbing the one 403 after recreate (section C) |
+| `POST /v1/self/update {image}` | section D |
 

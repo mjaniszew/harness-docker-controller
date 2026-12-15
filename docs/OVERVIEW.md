@@ -23,6 +23,11 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
   optional operable `network`, `[run]` resource/security limits, owned
   `dockerctl-run-*` containers reachable by logs/exec while alive; RUNBOOK
   section N), TTL caps, in-flight job registry.
+- **Container lifecycle + self routes** (task 03): list/inspect, sandbox
+  create (`dockerctl-sbx-*`), start/stop/restart, delete (confirm-gated for
+  configured containers), compose-service recreate, `POST /v1/self/restart`
+  and the confirm-gated `POST /v1/self/update` (health-polled, automatic
+  rollback to `<repo>:last-good`). RUNBOOK sections D and P.
 - **Compose scope**: every `/v1/compose` call validates the resolved compose
   model (`docker compose config`): no privileged/caps/devices/ports/host
   namespaces, only external operable networks, binds only under
@@ -77,6 +82,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 10. Secrets hygiene: RUNBOOK section L.
 11. Confirm gate approval (dockerctl-confirm): RUNBOOK section M.
 12. `/v1/run` ephemeral containers (body, limits, errors): RUNBOOK section N.
+13. Container lifecycle + self restart/update routes: RUNBOOK sections P and D.
 
 ## Pointers
 
