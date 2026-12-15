@@ -45,7 +45,12 @@ SECTIONS = {
     "compose": {"pinned_project_dir", "compose_files"},
     "images": {"allow"},
     "argv_rules": {"exact", "prefix"},
+    # task 02: optional limits for dockerctl-created (/v1/run) containers;
+    # the TTL cap stays [limits] run_ttl_cap_s (no second knob)
+    "run": {"memory", "cpus", "pids_limit", "read_only"},
 }
+
+_RUN_DEFAULTS = {"memory": "512m", "cpus": "1.0", "pids_limit": 256, "read_only": False}
 
 REQUIRED_SECTIONS = ("server", "networks", "auth", "limits")
 
@@ -331,6 +336,39 @@ def _build_images(parser):
     return SimpleNamespace(allow=_split_multi(raw.get("allow", "")))
 
 
+def _build_run(parser):
+    values = dict(_RUN_DEFAULTS)
+    if not parser.has_section("run"):
+        return SimpleNamespace(**values)
+    _check_keys("run", parser)
+    raw = dict(parser["run"])
+    if "memory" in raw:
+        memory = str(raw["memory"]).strip().lower()
+        if not re.fullmatch(r"[1-9][0-9]*[bkmg]?", memory):
+            raise ConfigError("[run] memory: expected e.g. 512m, got %r" % raw["memory"])
+        values["memory"] = memory
+    if "cpus" in raw:
+        cpus = str(raw["cpus"]).strip()
+        try:
+            ok = float(cpus) > 0
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ConfigError("[run] cpus: expected a positive number, got %r" % raw["cpus"])
+        values["cpus"] = cpus
+    if "pids_limit" in raw:
+        pids = _as_int("run", "pids_limit", raw["pids_limit"])
+        if pids <= 0:
+            raise ConfigError("[run] pids_limit must be > 0")
+        values["pids_limit"] = pids
+    if "read_only" in raw:
+        flag = str(raw["read_only"]).strip().lower()
+        if flag not in ("true", "false", "yes", "no", "1", "0", "on", "off"):
+            raise ConfigError("[run] read_only: expected a boolean, got %r" % raw["read_only"])
+        values["read_only"] = flag in ("true", "yes", "1", "on")
+    return SimpleNamespace(**values)
+
+
 def _build_argv_rules(parser):
     if not parser.has_section("argv_rules"):
         return ArgvRules()
@@ -356,4 +394,5 @@ def load_config(path):
         compose=_build_compose(parser),
         images=_build_images(parser),
         argv_rules=_build_argv_rules(parser),
+        run=_build_run(parser),
     )

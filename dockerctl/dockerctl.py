@@ -181,6 +181,12 @@ class FakeNetRunner:
                 "Containers": containers,
             }
             return (0, json.dumps([payload]), "")
+        if argv[:1] == ["inspect"] and "-f" in argv:
+            # task 02: State.StartedAt probe after wait (contract: started)
+            return (0, "2026-01-01T00:00:00Z\n", "")
+        if argv[:1] == ["start"]:
+            # task 02: create -> start; contract containers always start
+            return (0, "", "")
         if argv[:1] == ["inspect"]:
             target = argv[-1]
             nets = {}

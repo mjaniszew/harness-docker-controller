@@ -14,8 +14,9 @@ EXITED = "exited"
 CANCELLED = "cancelled"
 REAPED = "reaped"
 LOST = "lost"
+FAILED = "failed"  # task 02: a run whose container could not be started
 
-TERMINAL_STATES = frozenset({EXITED, CANCELLED, REAPED, LOST})
+TERMINAL_STATES = frozenset({EXITED, CANCELLED, REAPED, LOST, FAILED})
 
 _JOB_PREFIX = "dockerctl-job-"
 _RUN_PREFIX = "dockerctl-run-"

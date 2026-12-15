@@ -147,7 +147,7 @@ def test_cancelled_row_survives_epilogue_executor_error():
     assert final is not None
     # Invariant under test: never overwrite a terminal row from the epilogue.
     assert final["state"] == "cancelled", final
-    assert final.get("error_code") != "run_create_failed", final
+    assert final.get("error_code") not in ("run_create_failed", "run_failed"), final
 
 
 def test_cancelled_row_survives_epilogue_ttl_expiry():
@@ -200,4 +200,6 @@ def test_non_terminal_state_allows_epilogue_update():
 
     final = api.registry.get(job_id)
     assert final["state"] == "lost", final
-    assert final.get("error_code") == "run_create_failed", final
+    # task 02: a docker wait failure AFTER a successful create+start is
+    # 'run_failed' (run_create_failed is reserved for create itself)
+    assert final.get("error_code") == "run_failed", final

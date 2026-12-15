@@ -11,10 +11,17 @@ import uuid
 
 from .audit import utc_ts
 from .config import ArgvRuleError, ArgvRules, validate_argv
-from .executor import ExecutorError, ImageNotAllowed, ScopeDenied, TtlExceeded
+from .executor import (
+    ExecutorError,
+    ImageNotAllowed,
+    RunStartFailed,
+    ScopeDenied,
+    TtlExceeded,
+)
 from .jobs import (
     CANCELLED,
     EXITED,
+    FAILED,
     JobSupervisor,
     RingBuffer,
     RUNNING,
@@ -60,6 +67,92 @@ class ApiError(Exception):
         self.message = str(message)
         self.fields = dict(fields or {})
         self.audit = dict(audit or {})
+
+
+# Task 02 (RV-18): dockerctl-owned run containers + /v1/run input bounds.
+_OWNED_RUN_RE = r"dockerctl-run-[0-9a-f]{8}"
+_OWNER_LABEL = "dockerctl.owner"
+_OWNER_VALUE = "dockerctl"
+_ENV_KEY_RE = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
+_ENV_MAX_KEYS = 32
+_ENV_MAX_BYTES = 8192
+_WORKDIR_MAX = 256
+
+
+class _RunHandle:
+    """Job handle for /v1/run: the container's captured stdout/stderr land in
+    the same RingBuffers exec uses, so GET /v1/exec/{id}/stream and
+    status work unchanged. Output is fed once the container exits (or on
+    TTL expiry / cancel) - captured via docker logs before rm -f."""
+
+    def __init__(self, cap_bytes):
+        self.ring_out = RingBuffer(cap_bytes)
+        self.ring_err = RingBuffer(cap_bytes)
+        self.exit_code = None
+        self.duration_ms = None
+        self.bytes_out = 0
+        self.bytes_err = 0
+        self._t0 = time.monotonic()
+        self._done = threading.Event()
+        self._fed = False
+        self._lock = threading.Lock()
+
+    @property
+    def buffers_lost(self):
+        return bool(self.ring_out.lost or self.ring_err.lost)
+
+    def feed(self, stdout, stderr):
+        """Write captured output once (later duplicate captures are ignored)."""
+        with self._lock:
+            if self._fed:
+                return
+            self._fed = True
+            out = str(stdout or "").encode("utf-8", "replace")
+            err = str(stderr or "").encode("utf-8", "replace")
+            if out:
+                self.ring_out.write(out)
+                self.bytes_out += len(out)
+            if err:
+                self.ring_err.write(err)
+                self.bytes_err += len(err)
+
+    def finish(self, exit_code=None):
+        self.duration_ms = int((time.monotonic() - self._t0) * 1000)
+        if exit_code is not None:
+            self.exit_code = int(exit_code)
+        self._done.set()
+
+    def wait_terminal(self, timeout=None):
+        return self._done.wait(timeout)
+
+
+def _parse_run_env(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ApiError(400, "invalid_argument", "env must be an object of string values")
+    if len(raw) > _ENV_MAX_KEYS:
+        raise ApiError(400, "invalid_argument", "env has more than %d keys" % _ENV_MAX_KEYS)
+    total = 0
+    for key, value in raw.items():
+        if not isinstance(key, str) or not re.fullmatch(_ENV_KEY_RE, key):
+            raise ApiError(400, "invalid_argument", "env key %r is not a valid name" % (key,))
+        if not isinstance(value, str) or "\x00" in value:
+            raise ApiError(400, "invalid_argument", "env value for %s must be a string" % key)
+        total += len(key) + len(value.encode("utf-8")) + 1
+    if total > _ENV_MAX_BYTES:
+        raise ApiError(400, "invalid_argument", "env exceeds %d bytes" % _ENV_MAX_BYTES)
+    return dict(raw)
+
+
+def _parse_run_workdir(raw):
+    if raw is None:
+        return None
+    if (not isinstance(raw, str) or not raw.startswith("/") or "\x00" in raw
+            or len(raw) > _WORKDIR_MAX):
+        raise ApiError(400, "invalid_argument",
+                       "workdir must be an absolute path (<= %d chars)" % _WORKDIR_MAX)
+    return raw
 
 
 def _name_ok(container):
@@ -430,12 +523,28 @@ class Api(ApiComposeConfirm):
         if not any(
             re.fullmatch(pattern, container) for pattern in patterns.values()
         ):
+            if self._owned_run_container(container):
+                record["owned"] = True
+                return
             raise ApiError(
                 403,
                 "scope_denied",
                 "container is not in the approved containers map",
                 fields={"cause": "allowlist"},
             )
+
+    def _owned_run_container(self, container):
+        """Task 02: a dockerctl-run-<8hex> container carrying the dockerctl
+        owner label is addressable even without a [containers] pattern.
+        Network membership is still enforced by _gate_target / the
+        executor TOCTOU recheck."""
+        if self._executor is None or not re.fullmatch(_OWNED_RUN_RE, container):
+            return False
+        try:
+            labels = self._executor.inspect_labels(container)
+        except Exception:
+            return False
+        return labels.get(_OWNER_LABEL) == _OWNER_VALUE
 
     def _gate_target(self, record, container):
         self._validate_container(record, container)
@@ -725,6 +834,12 @@ class Api(ApiComposeConfirm):
             # (M2); a removal failure must never fail the cancel itself.
             if rec.get("kind") == "run" and rec.get("container_id"):
                 if self._executor is not None:
+                    handle = self._handles.get(job_id)
+                    if isinstance(handle, _RunHandle):
+                        out, err = self._executor.capture_logs(
+                            rec.get("container_id"), tail=self._run_logs_tail())
+                        handle.feed(out, err)
+                        handle.finish(None)
                     try:
                         self._executor.remove(rec.get("container_id"))
                     except Exception:
@@ -768,6 +883,9 @@ class Api(ApiComposeConfirm):
                     break
                 handle.wait_terminal(remaining)
 
+    def _run_logs_tail(self):
+        return int(getattr(self._cfg.limits, "logs_tail_max", 1000) or 1000)
+
     def _run_start(self, ctx, record, identity):
         body = self._body(ctx)
         image = body.get("image")
@@ -788,9 +906,27 @@ class Api(ApiComposeConfirm):
             raise ApiError(400, "invalid_argument", "ttl_s must be an integer")
         else:
             ttl_s = ttl_raw
+        env = _parse_run_env(body.get("env"))
+        workdir = _parse_run_workdir(body.get("workdir"))
+
+        # Network (task 02, RV-18): optional body field, must be one of the
+        # [networks] operable networks; default operable[0]. Anything else
+        # (host, bridge, default, a foreign network) is REJECTED.
+        operable = [str(n) for n in (self._cfg.networks.operable or [])]
+        requested = body.get("network")
+        if requested is None:
+            network = operable[0] if operable else ""
+        elif isinstance(requested, str):
+            network = requested
+        else:
+            raise ApiError(400, "invalid_argument", "network must be a string")
+        if network not in operable:
+            raise ApiError(403, "scope_denied", "network is not an operable network",
+                           fields={"cause": "network"})
+        record["networks"] = [network]
 
         if self._executor is None:
-            raise ApiError(503, "network_inspect_failed", "executor unavailable")
+            raise ApiError(503, "run_unavailable", "executor unavailable")
         try:
             self._executor.validate_image(image)
         except ImageNotAllowed as exc:
@@ -799,71 +935,29 @@ class Api(ApiComposeConfirm):
             self._executor.validate_ttl(ttl_s)
         except TtlExceeded as exc:
             raise ApiError(400, "invalid_argument", str(exc))
-
-        operable = [str(n) for n in (self._cfg.networks.operable or [])]
-        network = operable[0] if operable else ""
-        if network not in operable:
-            raise ApiError(403, "scope_denied", "no operable network selected")
-        # row-41 pinning guard lives HERE (API layer): network is operable[0]
-        # and a smuggled body "network" key is ignored. §8.9: audit run rows
-        # carry the created container's attached networks.
-        record["networks"] = [network]
-
         try:
             validate_argv(argv, self._argv_rules)
         except ArgvRuleError as exc:
             raise ApiError(400, "argv_not_allowed", str(exc))
 
+        estimate = 2 * self._ring_bytes
         job_id = uuid.uuid4().hex
         self._acquire_start_slots(job_id, identity)
+        if not self._memory_admission(estimate):
+            self._release_slot(job_id, identity)
+            raise ApiError(503, "daemon_busy", "memory bound exceeded")
         self._register_job(job_id, "run", RUNNING, image.strip(), identity)
+        handle = _RunHandle(self._ring_bytes)
+        self._handles[job_id] = handle
+        self._hold_bytes(job_id, estimate)
+        container = self._executor.run_container_name(job_id)
+        logs_tail = self._run_logs_tail()
 
-        if self._contract:
-            try:
-                cid, _ = self._executor.run_ephemeral(
-                    image=image,
-                    argv=[str(tok) for tok in argv],
-                    network=network,
-                    ttl_s=ttl_s,
-                    owner="dockerctl",
-                    job_id=job_id,
-                    wait_for_exit=True,
-                )
-            except ImageNotAllowed as exc:
-                self._release_slot(job_id)
-                self._registry.update(job_id, state="lost", error=str(exc))
-                raise ApiError(400, "image_not_allowed", str(exc))
-            except TtlExceeded as exc:
-                # post-create TTL kill (item 4.2): NEVER exit 0, NEVER
-                # image_not_allowed — state lost + run_ttl_expired
-                self._release_slot(job_id)
-                self._registry.update(
-                    job_id,
-                    state="lost",
-                    error=str(exc),
-                    error_code="run_ttl_expired",
-                    exit_code=None,
-                )
-                raise ApiError(503, "run_ttl_expired", str(exc))
-            except ExecutorError as exc:
-                self._release_slot(job_id)
-                self._registry.update(
-                    job_id, state="lost", error=str(exc),
-                    error_code="run_create_failed",
-                )
-                raise ApiError(503, "run_create_failed", str(exc))
-            self._registry.update(
-                job_id,
-                state=EXITED,
-                exit_code=0,
-                duration_ms=None,
-                bytes_out=0,
-                bytes_err=0,
-                buffers_lost=False,
-                container_id=cid,
-            )
+        def _fail(state, code, exc):
+            handle.finish(None)
+            self._release_bytes(job_id)
             self._release_slot(job_id)
-            return Response(202, {"container_id": cid, "job_id": job_id})
+            self._registry.update(job_id, state=state, error=str(exc), error_code=code)
 
         try:
             cid, _ = self._executor.run_ephemeral(
@@ -871,77 +965,75 @@ class Api(ApiComposeConfirm):
                 argv=[str(tok) for tok in argv],
                 network=network,
                 ttl_s=ttl_s,
-                owner="dockerctl",
+                owner=_OWNER_VALUE,
                 job_id=job_id,
                 wait_for_exit=False,
+                limits=getattr(self._cfg, "run", None),
+                env=env,
+                workdir=workdir,
             )
         except ImageNotAllowed as exc:
-            self._release_slot(job_id)
-            self._registry.update(job_id, state="lost", error=str(exc))
+            _fail("lost", "image_not_allowed", exc)
             raise ApiError(400, "image_not_allowed", str(exc))
         except TtlExceeded as exc:
-            # pre-create ttl VALIDATION failure (unchanged 400 mapping)
-            self._release_slot(job_id)
-            self._registry.update(job_id, state="lost", error=str(exc))
+            _fail("lost", "invalid_argument", exc)
             raise ApiError(400, "invalid_argument", str(exc))
+        except RunStartFailed as exc:
+            _fail(FAILED, "run_start_failed", exc)
+            raise ApiError(503, "run_start_failed", str(exc))
         except ExecutorError as exc:
-            self._release_slot(job_id)
-            self._registry.update(job_id, state="lost", error=str(exc))
-            raise ApiError(503, "network_inspect_failed", str(exc))
+            _fail("lost", "run_create_failed", exc)
+            raise ApiError(503, "run_create_failed", str(exc))
         self._registry.update(job_id, container_id=cid)
+        accepted = Response(202, {
+            "job_id": job_id, "container_id": cid, "container": container, "network": network,
+        })
 
         def _epilogue():
+            # INVARIANT (P2R2): the epilogue must NEVER overwrite a terminal
+            # row (cancelled/exited/lost/reaped) - only a live RUNNING row
+            # is updated; captured output is always fed (cancel feeds first).
             try:
-                code = self._executor.wait_and_remove(cid, ttl_s=ttl_s)
-                rec = self._registry.get(job_id)
-                if rec is not None and rec.get("state") == RUNNING:
+                code = self._executor.wait_and_remove(
+                    cid, ttl_s=ttl_s, on_output=handle.feed, logs_tail=logs_tail)
+                handle.finish(code)
+                cur = self._registry.get(job_id)
+                if cur is not None and cur.get("state") == RUNNING:
                     self._registry.update(
-                        job_id, state=EXITED, exit_code=int(code), container_id=cid
+                        job_id, state=EXITED, exit_code=int(code), container_id=cid,
+                        duration_ms=int(handle.duration_ms or 0),
+                        bytes_out=handle.bytes_out, bytes_err=handle.bytes_err,
+                        buffers_lost=handle.buffers_lost,
                     )
+                return None
             except TtlExceeded as exc:
-                # runtime TTL expiry in the async path: state lost +
-                # run_ttl_expired, exit_code stays None (never masquerade).
-                #
-                # INVARIANT (P2R2 NEW-ISSUE from Run A): the epilogue must
-                # NEVER overwrite a terminal row (cancelled/exited/lost/
-                # reaped). The current record is re-read first and only a
-                # live RUNNING row may be flipped to lost here — a run
-                # cancelled (DELETE) while this docker-wait is in flight
-                # stays cancelled forever; error_code/exit_code of a
-                # terminal row are never touched by the epilogue.
-                try:
-                    cur = self._registry.get(job_id)
-                    if cur is not None and cur.get("state") == RUNNING:
-                        self._registry.update(
-                            job_id,
-                            state="lost",
-                            error=str(exc),
-                            error_code="run_ttl_expired",
-                        )
-                except Exception:
-                    pass
+                handle.finish(None)
+                failure = ("lost", "run_ttl_expired", exc)
             except ExecutorError as exc:
-                # Same INVARIANT as the TtlExceeded handler above: never
-                # overwrite a terminal row from the epilogue; a cancelled
-                # row survives a failing epilogue wait untouched.
-                try:
-                    cur = self._registry.get(job_id)
-                    if cur is not None and cur.get("state") == RUNNING:
-                        self._registry.update(
-                            job_id,
-                            state="lost",
-                            error=str(exc),
-                            error_code="run_create_failed",
-                        )
-                except Exception:
-                    pass
+                handle.finish(None)
+                failure = ("lost", "run_failed", exc)
+            except Exception as exc:  # pragma: no cover - defensive
+                handle.finish(None)
+                failure = ("lost", "run_failed", exc)
+            finally:
+                self._release_bytes(job_id)
+                self._release_slot(job_id)
+            try:
+                cur = self._registry.get(job_id)
+                if cur is not None and cur.get("state") == RUNNING:
+                    self._registry.update(job_id, state=failure[0], error=str(failure[2]),
+                                          error_code=failure[1])
             except Exception:
                 pass
-            finally:
-                self._release_slot(job_id)
+            return failure
 
+        if self._contract:
+            failure = _epilogue()
+            if failure is not None and failure[1] == "run_ttl_expired":
+                raise ApiError(503, "run_ttl_expired", str(failure[2]))
+            return accepted
         threading.Thread(target=_epilogue, daemon=True).start()
-        return Response(202, {"container_id": cid, "job_id": job_id})
+        return accepted
 
     # ---- GET /v1/logs ----
 

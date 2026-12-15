@@ -1,5 +1,6 @@
 """Single Executor seam: every docker invocation starts here (stdlib only)."""
 
+import json
 import subprocess
 import threading
 import time
@@ -25,6 +26,17 @@ class ScopeDenied(ExecutorError):
     pass
 
 
+class RunStartFailed(ExecutorError):
+    """docker start of a created container failed (the container was removed)."""
+
+
+# Task 02 (RV-18): default resource/security limits for dockerctl-created
+# containers; overridden per daemon by the optional [run] config section.
+DEFAULT_RUN_LIMITS = {"memory": "512m", "cpus": "1.0", "pids_limit": 256, "read_only": False}
+
+_NEVER_STARTED = "0001-01-01"
+
+
 def real_docker_runner(argv, timeout_s=30):
     """Real runner: docker CLI as argv list (the docker token is prepended).
 
@@ -33,7 +45,8 @@ def real_docker_runner(argv, timeout_s=30):
     """
     try:
         proc = subprocess.run(
-            ["docker", *argv], capture_output=True, text=True, timeout=timeout_s
+            ["docker", *argv], capture_output=True, text=True, errors="replace",
+            timeout=timeout_s,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return (125, "", "docker CLI execution failed: %r" % (exc,))
@@ -190,73 +203,150 @@ class DockerExecutor:
     def inspect(self, target):
         return ["inspect", str(target)]
 
-    # ---- ephemeral run lifecycle ----
+    # ---- container lifecycle building blocks (task 02; reused by task 03) ----
 
-    def run_ephemeral(self, *, image, argv, network, ttl_s, owner, job_id,
-                      wait_for_exit=True):
-        """create -> wait -> rm -f (all recorded); returns (container_id, job_id)."""
-        self.validate_image(image)
-        self.validate_ttl(ttl_s)
-        cid = self.create_ephemeral(
-            image=image, argv=argv, network=network, owner=owner, job_id=job_id
-        )
-        if wait_for_exit:
-            self.finish_ephemeral(cid, ttl_s=ttl_s)
-        return (cid, job_id)
+    @staticmethod
+    def _limit(limits, key):
+        value = getattr(limits, key, None) if limits is not None else None
+        return DEFAULT_RUN_LIMITS[key] if value is None else value
 
-    def create_ephemeral(self, *, image, argv, network, owner, job_id):
-        create_argv = [
-            "create",
-            "--network",
-            str(network),
-            "--label",
-            "dockerctl.owner=%s" % owner,
-            "--label",
-            "dockerctl.job_id=%s" % job_id,
-            "--name",
-            "dockerctl-run-%s" % str(job_id)[:8],
-            str(image),
-            *[str(tok) for tok in argv],
+    def create_container(self, *, image, argv, network, name, labels=None,
+                         limits=None, env=None, workdir=None, alias=None):
+        """docker create with the hardened flag set; returns the container id.
+        Every flag precedes the image; argv tokens follow it verbatim."""
+        create_argv = ["create", "--name", str(name), "--network", str(network)]
+        if alias:
+            create_argv += ["--network-alias", str(alias)]
+        for key, value in (labels or {}).items():
+            create_argv += ["--label", "%s=%s" % (key, value)]
+        create_argv += [
+            "--memory", str(self._limit(limits, "memory")),
+            "--cpus", str(self._limit(limits, "cpus")),
+            "--pids-limit", str(int(self._limit(limits, "pids_limit"))),
         ]
+        if bool(self._limit(limits, "read_only")):
+            create_argv.append("--read-only")
+        create_argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        for key, value in (env or {}).items():
+            create_argv += ["--env", "%s=%s" % (key, value)]
+        if workdir:
+            create_argv += ["--workdir", str(workdir)]
+        create_argv += [str(image), *[str(tok) for tok in argv]]
         rc, stdout, stderr = self._run(create_argv)
         if rc != 0:
             raise ExecutorError(
-                "docker create failed: rc=%s out=%r" % (rc, str(stdout)[:200])
+                "docker create failed: rc=%s out=%r err=%r"
+                % (rc, str(stdout)[:200], str(stderr)[:200])
             )
         cid = str(stdout).strip()
         if not cid:
             raise ExecutorError("docker create returned no container id")
         return cid
 
-    def finish_ephemeral(self, cid, ttl_s=None):
-        """docker wait + rm -f epilogue; returns the captured exit code.
+    def start_container(self, cid):
+        """docker start; on failure the container is removed + RunStartFailed."""
+        rc, stdout, stderr = self._run(["start", str(cid)])
+        if rc != 0:
+            self.remove(cid)
+            raise RunStartFailed(
+                "docker start failed: rc=%s err=%r" % (rc, str(stderr or stdout)[:200])
+            )
+
+    def capture_logs(self, cid, tail=1000):
+        """Best-effort (stdout, stderr) of a container; never raises."""
+        try:
+            rc, stdout, stderr = self._run(["logs", "--tail", str(int(tail)), str(cid)])
+        except Exception:
+            return ("", "")
+        if rc != 0:
+            return ("", "")
+        return (str(stdout or ""), str(stderr or ""))
+
+    def inspect_labels(self, target):
+        """Config.Labels of a container (dict); {} when absent/unreadable."""
+        rc, stdout, _stderr = self._run(["inspect", str(target)])
+        if rc != 0:
+            return {}
+        try:
+            rows = json.loads(stdout)
+            row = rows[0] if isinstance(rows, list) else rows
+            labels = (row.get("Config") or {}).get("Labels") or {}
+        except (TypeError, ValueError, IndexError, AttributeError):
+            return {}
+        return dict(labels) if isinstance(labels, dict) else {}
+
+    def _never_started(self, cid):
+        rc, stdout, _stderr = self._run(["inspect", "-f", "{{.State.StartedAt}}", str(cid)])
+        return rc == 0 and str(stdout).strip().startswith(_NEVER_STARTED)
+
+    # ---- ephemeral run lifecycle ----
+
+    def run_ephemeral(self, *, image, argv, network, ttl_s, owner, job_id,
+                      wait_for_exit=True, limits=None, env=None, workdir=None,
+                      on_output=None, logs_tail=1000):
+        """validate -> create -> start [-> wait -> logs -> rm -f]; returns
+        (container_id, job_id). A start failure removes the container and
+        raises RunStartFailed (never a fake exit 0)."""
+        self.validate_image(image)
+        self.validate_ttl(ttl_s)
+        cid = self.create_ephemeral(
+            image=image, argv=argv, network=network, owner=owner, job_id=job_id,
+            limits=limits, env=env, workdir=workdir,
+        )
+        self.start_container(cid)
+        if wait_for_exit:
+            self.finish_ephemeral(cid, ttl_s=ttl_s, on_output=on_output, logs_tail=logs_tail)
+        return (cid, job_id)
+
+    @staticmethod
+    def run_container_name(job_id):
+        return "dockerctl-run-%s" % str(job_id)[:8]
+
+    def create_ephemeral(self, *, image, argv, network, owner, job_id,
+                         limits=None, env=None, workdir=None):
+        name = self.run_container_name(job_id)
+        return self.create_container(
+            image=image, argv=argv, network=network, name=name, alias=name,
+            labels={"dockerctl.owner": owner, "dockerctl.job_id": job_id},
+            limits=limits, env=env, workdir=workdir,
+        )
+
+    def finish_ephemeral(self, cid, ttl_s=None, on_output=None, logs_tail=1000):
+        """docker wait -> started check -> logs capture -> rm -f; returns
+        the container's real exit code.
 
         Bounded-poll shape (item 4.2, implemented truthfully since P2R2):
         EVERY wait iteration calls the runner with its own short timeout
         slice (min(remaining ttl, runner_max_slice_s)) and the loop is
-        bounded by the clock deadline t0 + ttl_s (self._clock for the TTL
-        deadline; time.monotonic measures the real per-iteration wall time
-        so fake/jumping clocks only feed the deadline). Slice handling:
-          - a runner EXCEPTION (converted by _run to the rc=125
-            "runner exception:" sentinel) is a slice attempt: LOOP and
-            retry until the deadline — never a propagating error;
+        bounded by the clock deadline t0 + ttl_s. Slice handling:
+          - a runner EXCEPTION (the rc=125 "runner exception:" sentinel)
+            is a slice attempt: LOOP and retry until the deadline;
           - any other rc != 0 whose iteration wall time reached the
-            iteration budget is a slice overrun: LOOP and retry (the
-            deadline pre-check of a later pass raises TtlExceeded);
+            iteration budget is a slice overrun: LOOP and retry;
           - any other rc != 0 with the deadline NOT passed is a genuine
-            failure: rm still happens + ExecutorError (NEVER exit 0).
-        When the deadline passes while the container is still running:
-        rm -f through the seam + TtlExceeded(container_id=cid) (existing
-        semantics preserved). wait_and_remove keeps the same return
-        contract (exit code int).
+            failure: logs captured, rm, ExecutorError (NEVER exit 0).
+        Deadline passed while running: logs captured, rm -f,
+        TtlExceeded(container_id=cid).
+        Task 02: a container that never started (State.StartedAt zero) is
+        an ExecutorError, and on_output(stdout, stderr) receives the
+        captured logs BEFORE every rm -f.
         """
         cid = str(cid)
         deadline = (
             self._clock() + float(ttl_s) if ttl_s is not None else None
         )
 
-        def _ttl_expired():
+        def _capture_and_remove():
+            out, err = self.capture_logs(cid, tail=logs_tail)
+            if on_output is not None:
+                try:
+                    on_output(out, err)
+                except Exception:
+                    pass
             self.remove(cid)
+
+        def _ttl_expired():
+            _capture_and_remove()
             raise TtlExceeded(
                 "ttl %s s exceeded for container %s" % (ttl_s, cid),
                 container_id=cid,
@@ -282,24 +372,24 @@ class DockerExecutor:
                     code = int(str(stdout).strip().splitlines()[-1])
                 except (IndexError, ValueError):
                     code = 0
-                self.remove(cid)
+                if self._never_started(cid):
+                    self.remove(cid)
+                    raise ExecutorError(
+                        "container %s never started (State.StartedAt is zero)" % cid
+                    )
+                _capture_and_remove()
                 return code
-            # slice handling: a raised runner exception or a runner call
-            # that overran its iteration budget is a slice-timeout — retry
-            # (the loop-head deadline check trips TtlExceeded in time).
-            # Everything else, deadline not passed: a GENUINE wait failure —
-            # distinct from ttl — never exit code 0.
             if raised or wall >= budget:
                 continue
-            self.remove(cid)
+            _capture_and_remove()
             raise ExecutorError(
                 "docker wait failed rc=%s out=%r err=%r"
                 % (rc, str(stdout)[:200], str(stderr)[:200])
             )
 
-    def wait_and_remove(self, cid, ttl_s=None):
-        """Background epilogue for async runs (ttl-bounded wait then rm -f)."""
-        return self.finish_ephemeral(cid, ttl_s=ttl_s)
+    def wait_and_remove(self, cid, ttl_s=None, on_output=None, logs_tail=1000):
+        """Background epilogue for async runs (ttl-bounded wait, logs, rm -f)."""
+        return self.finish_ephemeral(cid, ttl_s=ttl_s, on_output=on_output, logs_tail=logs_tail)
 
     # ---- exec precheck (item 6): deny BEFORE record, pure recording ----
 
