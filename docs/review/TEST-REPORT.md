@@ -146,3 +146,24 @@ The user's pre-existing containers and networks were not touched.
 | `pytest --runxfail tests/review` | 65 failed (each for its defect) |
 | `pytest tests` (no docker binary) | 219 passed, 5 failed (RV-19 tests, same as baseline), 3 skipped, 65 xfailed |
 | `pytest tests` (stub docker on PATH) | 224 passed, 3 skipped, 65 xfailed |
+
+## 5. Task 01: confirm gate hardening (2026-12-15)
+
+RED (`--runxfail`, before implementing): 9 failed. The xfail markers were then removed and DoD tests added, giving 22 failing tests in the RED commit.
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| task-01 targeted tests (RV-01/07/17/24 + test_auth, test_gate_store, test_confirm_helper, contract blocker2 + compose_confirm) | 43 passed |
+| `pytest tests` (stub docker) | 244 passed, 3 skipped, 56 xfailed |
+| `pytest tests` (no docker binary) | 239 passed, 5 failed (RV-19, unchanged), 3 skipped, 56 xfailed |
+
+Real Docker e2e (`tests/e2e/run_e2e.sh`, logs in `docs/review/e2e/`):
+
+| # | Before | After task 01 |
+|---|---|---|
+| 08 | BUG: the agent self-approved (200) and got a token (201) | PASS: `approve(agent token)=403 approval_not_allowed`; token after the attempt=403 |
+| 08b | BUG: compose down with the self-issued token ran (202) | PASS: compose down without host approval gives 403 `confirm_required` |
+| 08c | n/a | PASS: `docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py approve <id>`, then token 201, a second token 403, and compose down 202 (harness removed) |
+
+Every other scenario is unchanged (06 is still BUG-CONFIRMED and is task 02's job). Cleanup leaves nothing behind.

@@ -40,3 +40,38 @@ Existing tests and conftest files are also untouched.
     ... pytest -q --runxfail tests/review
     # real e2e against Docker (cleans up after itself)
     tests/e2e/run_e2e.sh
+
+## Task 01: confirm gate hardening (RV-01, RV-07, RV-17, RV-24), 2026-12-15
+
+Production code changed:
+- `dockerctl/api_compose_confirm.py`
+  - `POST /v1/confirm {"approve"}` now returns 403 `approval_not_allowed`, and the intent is left untouched.
+  - Intents, tokens and consume are bound to the calling identity.
+  - The store keeps its own wall clock.
+- `dockerctl/gate.py` (`IntentStore`)
+  - RLock plus `fcntl.flock(<dir>/.store.lock)` across read-check-append, so the daemon and the helper are safe as separate processes.
+  - Wall-clock times; legacy monotonic rows count as expired.
+  - One token per approval; atomic consume.
+  - New `reject()` and `list_intents()`.
+  - Intents store `owner` and `payload` (for operator review).
+- `dockerctl/auth.py`: every token-dir key (`token`, `token.grace`) authenticates as `dir:tokens`, so identity survives rotation.
+- `confirm_helper.py`: rewritten.
+  - Direct IntentStore write with no network code.
+  - `list` / `approve` / `reject`, plus `--state-dir`.
+  - Exit codes 0/2/3; the helper lock moved to `<state>/confirm/.helper.lock`.
+
+Tests:
+- RV-01/07/17/24 xfail markers removed, plus 14 new DoD tests.
+- Intentionally changed:
+  - `tests/unit/test_auth.py`: `dir:tokens` identity.
+  - `tests/contract/test_p3fix_blocker2_approve.py`: inverted to assert HTTP approval is refused.
+  - `tests/contract/contract_helpers.py`: store clock.
+  - `tests/review/test_rv_07` fixture: no longer patches the removed `urllib`.
+
+E2E: scenarios 08/08b flipped, and 08c added (host-side approval via `docker exec`).
+
+Docs: RUNBOOK section B (identity note), new RUNBOOK section M (approval flow + error vocabulary), OVERVIEW confirm bullet.
+
+Deferred, by decision:
+- `[auth] admin_keys` tier: there is no admin API surface to protect.
+- Per-key source-container binding: moves to task 09.
