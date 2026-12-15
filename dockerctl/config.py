@@ -17,6 +17,9 @@ SECTIONS = {
         "state_dir",
         "cert_file",
         "key_file",
+        "handshake_timeout_s",
+        "max_body_bytes",
+        "max_connections",
     },
     "networks": {
         "accept_from",
@@ -44,6 +47,7 @@ SECTIONS = {
         "run_ttl_cap_s",
         "docker_runner_slice_s",
         "watch_interval_s",
+        "max_streams",
     },
     "containers": None,  # free-form: name -> anchored regex
     "compose": {"pinned_project_dir", "compose_files", "bind_allow", "agent_service",
@@ -72,6 +76,7 @@ _LIMIT_DEFAULTS = {
     "run_default_ttl_s": 600,
     "run_ttl_cap_s": 3600,
     "watch_interval_s": 5,
+    "max_streams": 16,
 }
 _SLICE_DEFAULT_S = 5.0
 _RELOAD_DEFAULT_S = 15
@@ -254,12 +259,22 @@ def _build_server(parser):
         state_dir = DEFAULT_STATE_DIR
     cert_file = str(raw.get("cert_file", "")).strip() or state_dir.rstrip("/") + "/server.crt"
     key_file = str(raw.get("key_file", "")).strip() or state_dir.rstrip("/") + "/server.key"
+    # task 06 (RV-15/RV-16/RV-22): connection-level bounds
+    limits = {}
+    for key, default, minimum in (("handshake_timeout_s", 10, 1),
+                                  ("max_body_bytes", 1 << 20, 1024),
+                                  ("max_connections", 64, 1)):
+        value = _as_int("server", key, raw.get(key, default))
+        if value < minimum:
+            raise ConfigError("[server] %s must be >= %d" % (key, minimum))
+        limits[key] = value
     return SimpleNamespace(
         listen_port=_as_int("server", "listen_port", raw.get("listen_port", 8443)),
         allow_loopback=_as_bool("server", "allow_loopback", raw.get("allow_loopback", "false")),
         state_dir=state_dir,
         cert_file=cert_file,
         key_file=key_file,
+        **limits,
     )
 
 

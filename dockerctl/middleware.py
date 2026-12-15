@@ -102,11 +102,33 @@ class RequestContext:
 
 
 class Response:
-    def __init__(self, status, json=None, headers=None, raw=None):
+    """json (object body) | raw (pre-serialized text) | stream (iterator of
+    text chunks, task 06 / RV-22: written with chunked transfer encoding as
+    produced). `raw` on a streaming response lazily drains the stream, so
+    in-process callers (tests) can still read the whole body."""
+
+    def __init__(self, status, json=None, headers=None, raw=None, stream=None):
         self.status = status
         self.json = json
         self.headers = headers or {}
-        self.raw = raw  # pre-serialized text (JSONL streams); json wins if set
+        self._raw = raw
+        self.stream = stream
+
+    @property
+    def raw(self):
+        if self._raw is None and self.stream is not None:
+            stream, self.stream = self.stream, None
+            try:
+                self._raw = "".join(str(chunk) for chunk in stream)
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+        return self._raw
+
+    @raw.setter
+    def raw(self, value):
+        self._raw = value
 
     @property
     def emitted(self):
@@ -221,6 +243,20 @@ class Middleware:
             )
         except Exception:
             pass
+
+    def source_allowed(self, ctx):
+        """Task 06 (RV-16): the pre-body source check - True when the peer is
+        loopback-allowed or a member of an accept_from network. A False (or
+        an inspect failure) makes the handler call serve() WITHOUT reading
+        the body, which produces the normal audited 403/503."""
+        peer = getattr(ctx, "peer_ip", None)
+        if self._allow_loopback and _is_loopback(peer):
+            return True
+        try:
+            return self._scope.resolve_peer(peer) is not None or \
+                self._scope.resolve_peer(peer) is not None
+        except NetworkInspectFailed:
+            return False
 
     def _pipeline(self, ctx, record):
         # 1. SOURCE-NETWORK GATE (before any token processing)

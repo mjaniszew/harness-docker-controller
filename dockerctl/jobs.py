@@ -415,8 +415,12 @@ class Reconciler:
     it is a safe no-op when the watcher was never started.
     """
 
+    # task 06 (RV-13): -a (exited/created orphans too) + --no-trunc; the
+    # output is NDJSON (one JSON object per line), parsed line by line
     PS_ARGV = [
         "ps",
+        "-a",
+        "--no-trunc",
         "--filter",
         "label=%s=dockerctl" % _OWNER_LABEL,
         "--format",
@@ -529,12 +533,18 @@ class Reconciler:
         rc, stdout, stderr = self._norm(tuple(res))
         if rc != 0:
             return (adopted, reaped, skipped)
-        try:
-            rows = json.loads(stdout)
-        except (TypeError, ValueError):
-            return (adopted, reaped, skipped)
-        if not isinstance(rows, list):
-            return (adopted, reaped, skipped)
+        rows = []
+        for line in str(stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (TypeError, ValueError):
+                skipped += 1
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
         for row in rows:
             if not isinstance(row, dict):
                 continue

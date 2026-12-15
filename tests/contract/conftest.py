@@ -70,6 +70,8 @@ def contract_env(contract_certs):
     ini_path = state_dir / "dockerctl-contract.ini"
     ini_path.write_text(
         "[server]\n"
+        # task 06 (RV-16): the overflow rows POST a ~6 MiB exec argv on purpose
+        "max_body_bytes = 16777216\n"
         "listen_port = 8444\n"
         "allow_loopback = true\n"
         f"state_dir = {state_dir}\n"

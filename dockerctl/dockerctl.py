@@ -21,7 +21,7 @@ from .auth import CredentialError, CredentialStore
 from .config import ArgvRules, ConfigError, load_config
 from .executor import DockerExecutor, ScopeDenied, real_docker_runner
 from .jobs import AdoptionSlots, JobRegistry, JobSupervisor, Reconciler
-from .middleware import Middleware, RateLimiter, RequestContext, Response
+from .middleware import Middleware, RateLimiter, RequestContext, Response, _error
 from .networkscope import NetworkInspectFailed, NetworkScope
 
 # Task 08 (RV-20): production has NO contract/test mode. Test fakes live in
@@ -99,10 +99,56 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._dispatch()
 
+    def _pre_body(self, ctx):
+        """Task 06 (RV-16): Content-Length shape + size bound + the source
+        gate all run BEFORE a single body byte is read. Returns an early
+        Response (connection closed afterwards) or None."""
+        raw = (ctx.headers or {}).get("content-length")
+        length = 0
+        if raw not in (None, ""):
+            try:
+                length = int(str(raw).strip())
+                if length < 0:
+                    raise ValueError(raw)
+            except ValueError:
+                self.close_connection = True
+                self._audit_early(ctx, "invalid_argument")
+                return _error(400, "invalid_argument", "malformed Content-Length header")
+        limit = int(getattr(self.server, "max_body_bytes", 1 << 20) or (1 << 20))
+        if length > limit:
+            self.close_connection = True
+            self._audit_early(ctx, "body_too_large")
+            return _error(413, "body_too_large",
+                          "request body of %d bytes exceeds the %d byte limit" % (length, limit))
+        allowed = getattr(self.server.middleware, "source_allowed", None)
+        if length > 0 and allowed is not None and not allowed(ctx):
+            # non-member (or unverifiable) peer: the normal audited 403/503
+            # from the pipeline, without ever reading its body
+            self.close_connection = True
+            return self.server.middleware.serve(ctx)
+        self._pending_body = length
+        return None
+
+    def _audit_early(self, ctx, code):
+        try:
+            self.server.audit.request({
+                "ts": utc_ts(), "peer_ip": getattr(ctx, "peer_ip", None),
+                "source_network": None, "identity_source": None, "identity": None,
+                "endpoint": getattr(ctx, "path", None), "method": getattr(ctx, "method", None),
+                "outcome": code, "error_code": code,
+            })
+        except Exception:
+            pass
+
     def _dispatch(self):
         try:
+            self._pending_body = 0
             ctx = self._build_ctx()
-            resp = self.server.middleware.serve(ctx)
+            resp = self._pre_body(ctx)
+            if resp is None:
+                if self._pending_body > 0:
+                    ctx.body = self.rfile.read(self._pending_body)
+                resp = self.server.middleware.serve(ctx)
         except Exception as exc:
             resp = Response(
                 500,
@@ -151,17 +197,32 @@ class _RequestHandler(BaseHTTPRequestHandler):
         }
         ctx.peer_ip = effective_peer(self.server, headers, self.client_address[0])
         ctx.bearer = _parse_bearer(headers.get("authorization"))
-        body = None
-        try:
-            length = int(headers.get("content-length", "0") or 0)
-        except ValueError:
-            length = 0
-        if length > 0:
-            body = self.rfile.read(length)
-        ctx.body = body
+        ctx.body = None  # task 06: read later, after the pre-body checks
         return ctx
 
     def _write(self, resp):
+        stream = getattr(resp, "stream", None)
+        if stream is not None and resp.json is None:
+            # task 06 (RV-22): chunked transfer encoding, one flush per event
+            self.send_response(resp.status)
+            for key, value in (resp.headers or {}).items():
+                self.send_header(key, value)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for chunk in stream:
+                    data = str(chunk).encode("utf-8")
+                    if not data:
+                        continue
+                    self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+            return
         raw = getattr(resp, "raw", None)
         if raw is not None and resp.json is None:
             payload = str(raw).encode("utf-8")
@@ -187,9 +248,56 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
 
 class _Server(ThreadingHTTPServer):
+    """Task 06 (RV-15): the listening socket stays plain TCP; each accepted
+    connection gets its TLS handshake INSIDE its own worker thread with a
+    timeout, so an idle or slow peer can never stall the accept loop.
+    Worker threads are bounded by a semaphore ([server] max_connections);
+    when saturated a new connection is closed immediately."""
+
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+    ssl_context = None
+    handshake_timeout_s = 10.0
+    max_body_bytes = 1 << 20
+    _slots = None
+
+    def process_request(self, request, client_address):
+        if self._slots is not None and not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            if self._slots is not None:
+                self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self._slots is not None:
+                self._slots.release()
+
+    def finish_request(self, request, client_address):
+        if self.ssl_context is None:
+            return super().finish_request(request, client_address)
+        request.settimeout(float(self.handshake_timeout_s))
+        tls_sock = self.ssl_context.wrap_socket(
+            request, server_side=True, do_handshake_on_connect=False)
+        try:
+            try:
+                tls_sock.do_handshake()
+            except (OSError, ssl.SSLError):
+                return  # idle/slow/garbage peer: dropped, only this worker spent
+            tls_sock.settimeout(None)
+            self.RequestHandlerClass(tls_sock, client_address, self)
+        finally:
+            try:
+                tls_sock.close()
+            except OSError:
+                pass
 
 
 class Daemon:
@@ -355,7 +463,12 @@ class Daemon:
             httpd.middleware = self._middleware
             httpd.audit = self._audit
             httpd.peer_override_header = self._peer_override_header
-            httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
+            # task 06 (RV-15): per-connection TLS in the worker thread
+            httpd.ssl_context = tls
+            httpd.handshake_timeout_s = float(getattr(self._cfg.server, "handshake_timeout_s", 10) or 10)
+            httpd.max_body_bytes = int(getattr(self._cfg.server, "max_body_bytes", 1 << 20) or (1 << 20))
+            httpd._slots = threading.BoundedSemaphore(
+                int(getattr(self._cfg.server, "max_connections", 64) or 64))
             self._servers.append(httpd)
             thread = threading.Thread(
                 target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True

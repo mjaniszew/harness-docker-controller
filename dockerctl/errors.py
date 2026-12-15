@@ -25,6 +25,8 @@ ERROR_CODES = {
     "not_found": (404, "unknown route or job (or another identity's job)"),
     "container_not_found": (404, "target container absent from the engine"),
     "buffer_lost": (410, "requested stream offset already evicted; fields.frontier"),
+    "body_too_large": (413, "request body exceeds [server] max_body_bytes (nothing was read)"),
+    "too_many_streams": (429, "[limits] max_streams concurrent streams already open"),
     "rate_limited": (429, "rate limit exceeded; fields.retry_after_s"),
     "internal_error": (500, "unexpected daemon failure (also job spawn failure)"),
     "network_inspect_failed": (503, "network membership could not be verified (fail-closed)"),

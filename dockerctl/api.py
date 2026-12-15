@@ -118,6 +118,42 @@ class _RunHandle:
         return self._done.wait(timeout)
 
 
+class _GuardedStream:
+    """Iterator wrapper that ALWAYS runs `release` exactly once - when the
+    stream is exhausted, closed, or garbage-collected unstarted (task 06:
+    max_streams slots can never leak)."""
+
+    def __init__(self, gen, release):
+        self._gen = gen
+        self._release = release
+        self._done = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._gen)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._done:
+            return
+        self._done = True
+        try:
+            self._gen.close()
+        finally:
+            self._release()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _parse_run_env(raw):
     if raw is None:
         return {}
@@ -390,6 +426,24 @@ class Api(ApiContainers, ApiComposeConfirm):
             if self._bytes_held + estimate > bound:
                 return False
         return True
+
+    def _acquire_stream_slot(self):
+        """[limits] max_streams concurrent streams (task 06, RV-22)."""
+        if getattr(self, "_stream_slots", None) is None:
+            cap = int(getattr(self._cfg.limits, "max_streams", 16) or 16)
+            self._stream_slots = threading.BoundedSemaphore(cap)
+        if not self._stream_slots.acquire(blocking=False):
+            raise ApiError(429, "too_many_streams",
+                           "too many concurrent streams; retry when one finishes")
+        released = [False]
+        slots = self._stream_slots
+
+        def release():
+            if not released[0]:
+                released[0] = True
+                slots.release()
+
+        return release
 
     def _hold_bytes(self, job_id, estimate):
         with self._mem_lock:
@@ -727,94 +781,104 @@ class Api(ApiContainers, ApiComposeConfirm):
                     fields={"frontier": int(ring.frontier)},
                 )
 
-        lines = []
-        seq = [0]
+        # task 06 (RV-22): an incremental generator, written chunked by the
+        # handler; event shapes unchanged. Bounded by [limits] max_streams.
+        slot_release = self._acquire_stream_slot()
 
-        def chunk_line(name, offset, data):
-            seq[0] += 1
-            event = {
-                "seq": seq[0],
-                "byte_offset": int(offset),
-                "stream": name,
-                "data": data.decode("utf-8", "replace"),
-            }
-            lines.append(json.dumps(event, separators=(",", ":")))
+        def _events(rec):
+            lines = []
+            seq = [0]
 
-        rings = (
-            ("stdout", handle.ring_out) if handle else None,
-            ("stderr", handle.ring_err) if handle else None,
-        )
-        lost_emitted = set()
-        deadline = time.monotonic() + self._follow_s
-        while True:
-            had_new = False
+            def chunk_line(name, offset, data):
+                seq[0] += 1
+                event = {
+                    "seq": seq[0],
+                    "byte_offset": int(offset),
+                    "stream": name,
+                    "data": data.decode("utf-8", "replace"),
+                }
+                lines.append(json.dumps(event, separators=(",", ":")))
+
+            rings = (
+                ("stdout", handle.ring_out) if handle else None,
+                ("stderr", handle.ring_err) if handle else None,
+            )
+            lost_emitted = set()
+            deadline = time.monotonic() + self._follow_s
+            while True:
+                had_new = False
+                for entry in rings:
+                    if entry is None:
+                        continue
+                    name, ring = entry
+                    try:
+                        chunks = ring.read_from(cursors[name])
+                    except Exception as exc:
+                        frontier = int(getattr(exc, "frontier", getattr(ring, "frontier", cursors[name])))
+                        if name not in lost_emitted:
+                            lines.append(json.dumps({"stream_lost": True}, separators=(",", ":")))
+                            lost_emitted.add(name)
+                        cursors[name] = frontier
+                        continue
+                    for chunk in chunks:
+                        chunk_line(name, cursors[name], chunk)
+                        cursors[name] += len(chunk)
+                    if chunks:
+                        had_new = True
+                terminal = rec.get("state") in TERMINAL_STATES or (
+                    handle is not None and handle.exit_code is not None
+                )
+                if terminal:
+                    rec = self._registry.get(job_id) or rec
+                    rec = self._sync_from_handle(job_id, rec)
+                    if not had_new:
+                        break
+                if time.monotonic() > deadline:
+                    break
+                while lines:
+                    yield lines.pop(0) + "\n"
+                time.sleep(0.05)
+
+            # any eviction that the drain outraced (cursor never fell behind the
+            # frontier) still must be surfaced before the terminal event
             for entry in rings:
                 if entry is None:
                     continue
                 name, ring = entry
-                try:
-                    chunks = ring.read_from(cursors[name])
-                except Exception as exc:
-                    frontier = int(getattr(exc, "frontier", getattr(ring, "frontier", cursors[name])))
-                    if name not in lost_emitted:
-                        lines.append(json.dumps({"stream_lost": True}, separators=(",", ":")))
-                        lost_emitted.add(name)
-                    cursors[name] = frontier
-                    continue
-                for chunk in chunks:
-                    chunk_line(name, cursors[name], chunk)
-                    cursors[name] += len(chunk)
-                if chunks:
-                    had_new = True
-            terminal = rec.get("state") in TERMINAL_STATES or (
-                handle is not None and handle.exit_code is not None
+                if ring.lost and name not in lost_emitted:
+                    lines.append(json.dumps({"stream_lost": True}, separators=(",", ":")))
+                    lost_emitted.add(name)
+
+            # Fabricated-terminal fix (item 7.2): the last line is the pinned
+            # deadline marker when the loop ended without a real exit code to
+            # report; a real terminal event is emitted ONLY for a terminal job
+            # whose registry exit_code is an int (sync_from_handle). Never a
+            # fabricated exit_code -1.
+            rec = self._registry.get(job_id) or rec
+            real_terminal = bool(
+                rec.get("state") in TERMINAL_STATES
+                or (handle is not None and handle.exit_code is not None)
             )
-            if terminal:
-                rec = self._registry.get(job_id) or rec
+            if real_terminal:
                 rec = self._sync_from_handle(job_id, rec)
-                if not had_new:
-                    break
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.05)
+                code = rec.get("exit_code")
+            else:
+                code = None
+            if real_terminal and isinstance(code, int):
+                duration = rec.get("duration_ms")
+                terminal_event = {
+                    "exit_code": int(code),
+                    "duration_ms": int(duration) if isinstance(duration, int) else 0,
+                }
+                lines.append(json.dumps(terminal_event, separators=(",", ":")))
+            else:
+                lines.append(_STREAM_TIMEOUT_MARKER)
+            while lines:
+                yield lines.pop(0) + "\n"
 
-        # any eviction that the drain outraced (cursor never fell behind the
-        # frontier) still must be surfaced before the terminal event
-        for entry in rings:
-            if entry is None:
-                continue
-            name, ring = entry
-            if ring.lost and name not in lost_emitted:
-                lines.append(json.dumps({"stream_lost": True}, separators=(",", ":")))
-                lost_emitted.add(name)
-
-        # Fabricated-terminal fix (item 7.2): the last line is the pinned
-        # deadline marker when the loop ended without a real exit code to
-        # report; a real terminal event is emitted ONLY for a terminal job
-        # whose registry exit_code is an int (sync_from_handle). Never a
-        # fabricated exit_code -1.
-        rec = self._registry.get(job_id) or rec
-        real_terminal = bool(
-            rec.get("state") in TERMINAL_STATES
-            or (handle is not None and handle.exit_code is not None)
-        )
-        if real_terminal:
-            rec = self._sync_from_handle(job_id, rec)
-            code = rec.get("exit_code")
-        else:
-            code = None
-        if real_terminal and isinstance(code, int):
-            duration = rec.get("duration_ms")
-            terminal_event = {
-                "exit_code": int(code),
-                "duration_ms": int(duration) if isinstance(duration, int) else 0,
-            }
-            lines.append(json.dumps(terminal_event, separators=(",", ":")))
-        else:
-            lines.append(_STREAM_TIMEOUT_MARKER)
         return Response(
             200,
-            raw="\n".join(lines) + "\n",
+            stream=_GuardedStream(_events(rec), slot_release),
             headers={"Content-Type": "application/x-ndjson"},
         )
 
@@ -1032,9 +1096,32 @@ class Api(ApiContainers, ApiComposeConfirm):
 
     # ---- GET /v1/logs ----
 
-    _LOGS_POLL_INTERVAL_S = 0.05  # follow poll cadence (spec: 0.02..0.5 s)
+    # task 06 (RV-14): follow polls at most every 0.5 s -> at most one
+    # `docker logs` spawn per interval per follow request
+    _LOGS_POLL_INTERVAL_S = 0.5
+    _SINCE_RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2})$")
+    _TS_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2}T\S+) (.*)$")
+
+    @staticmethod
+    def _new_lines(prev, cur):
+        """Lines of `cur` not already emitted: drop the longest prefix of
+        `cur` equal to a suffix of `prev` (sliding tail window)."""
+        for k in range(min(len(prev), len(cur)), 0, -1):
+            if prev[-k:] == cur[:k]:
+                return cur[k:]
+        return cur
+
+    def _logs_argv(self, container, tail, since=None, timestamps=False):
+        argv = list(self._executor.logs_argv(container, tail))
+        extra = []
+        if since:
+            extra += ["--since", since]
+        if timestamps:
+            extra.append("--timestamps")
+        return argv[:-1] + extra + argv[-1:] if extra else argv
 
     def _logs(self, ctx, record, identity):
+        self._limit_control(record, identity)  # task 06 (RV-14): metered
         query = dict(getattr(ctx, "query", {}) or {})
         container = query.get("container")
         self._gate_target(record, container)  # validates once (RV-25)
@@ -1050,12 +1137,23 @@ class Api(ApiContainers, ApiComposeConfirm):
                 raise ApiError(400, "invalid_argument", "tail must be positive")
         truncated = tail > self._tail_max
         tail = min(tail, self._tail_max)
+        since = None
+        raw_since = query.get("since")
+        if raw_since not in (None, ""):
+            raw_since = str(raw_since).strip()
+            if raw_since.isdigit():
+                since = "%ss" % int(raw_since)
+            elif self._SINCE_RFC3339.match(raw_since):
+                since = raw_since
+            else:
+                raise ApiError(400, "invalid_argument",
+                               "since must be seconds (int) or an RFC3339 timestamp")
+        follow = query.get("follow") in ("", "1", "true", "yes", "on")
 
         if self._executor is None:
             raise ApiError(503, "executor_unavailable", "executor unavailable")
         rc, stdout, stderr = self._executor.run(
-            self._executor.logs_argv(container, tail)
-        )
+            self._logs_argv(container, tail, since=since, timestamps=follow))
         if rc != 0:
             # typed-error matching over BOTH streams (item 7.3): a
             # "no such object" occurrence maps to the 404; any other failure
@@ -1068,45 +1166,47 @@ class Api(ApiContainers, ApiComposeConfirm):
         if len(lines) > tail:
             lines = lines[-tail:]
             truncated = True
-        if query.get("follow") not in ("", "1", "true", "yes", "on"):
+        if not follow:
             return Response(
                 200,
                 {"container": container, "lines": lines, "truncated": bool(truncated)},
             )
 
-        # follow mode (item 2b / row 31): JSONL — every tail-clamped fetched
-        # line as ONE chunk line first, then poll until the follow deadline
-        # emitting NEW lines only when the fetched line LIST grows vs the
-        # previous poll (no repeated chunk for an unchanged tail window), then
-        # the byte-exact deadline marker as the last line.
-        out_lines = [
-            json.dumps({"event": "chunk", "data": ln}, separators=(",", ":"))
-            for ln in lines
-        ]
-        emitted = len(lines)
+        # follow mode (row 31 shape kept): {"event":"chunk","data":...} per
+        # NEW line, then the byte-exact deadline marker. Task 06: streamed
+        # (chunked) as lines arrive, sliding-window de-duplication, bounded
+        # polling, max_streams slot.
+        slot_release = self._acquire_stream_slot()
         deadline = time.monotonic() + self._follow_s
-        while True:
-            if time.monotonic() > deadline:
-                break
-            time.sleep(self._LOGS_POLL_INTERVAL_S)
-            if time.monotonic() > deadline:
-                break
-            rc, stdout, stderr = self._executor.run(
-                self._executor.logs_argv(container, tail)
-            )
-            if rc != 0:
-                continue  # fail-soft: keep polling until the deadline
-            fetched = [ln for ln in str(stdout).splitlines()]
-            if len(fetched) > emitted:
-                for ln in fetched[emitted:]:
-                    out_lines.append(
-                        json.dumps({"event": "chunk", "data": ln}, separators=(",", ":"))
-                    )
-                emitted = len(fetched)
-        out_lines.append(_STREAM_TIMEOUT_MARKER)
+
+        def _chunk(raw_line):
+            m = self._TS_PREFIX.match(raw_line)
+            data = m.group(2) if m else raw_line
+            return json.dumps({"event": "chunk", "data": data}, separators=(",", ":")) + "\n"
+
+        def _events(prev):
+            for ln in prev:
+                yield _chunk(ln)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(self._LOGS_POLL_INTERVAL_S, remaining))
+                if time.monotonic() > deadline:
+                    break
+                rc2, out2, _err2 = self._executor.run(
+                    self._logs_argv(container, tail, since=since, timestamps=True))
+                if rc2 != 0:
+                    continue  # fail-soft: keep polling until the deadline
+                fetched = [ln for ln in str(out2).splitlines()]
+                for ln in self._new_lines(prev, fetched):
+                    yield _chunk(ln)
+                prev = fetched
+            yield _STREAM_TIMEOUT_MARKER + "\n"
+
         return Response(
             200,
-            raw="\n".join(out_lines) + "\n",
+            stream=_GuardedStream(_events(lines), slot_release),
             headers={"Content-Type": "application/x-ndjson"},
         )
 
