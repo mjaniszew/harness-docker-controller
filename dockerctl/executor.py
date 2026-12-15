@@ -283,6 +283,44 @@ class DockerExecutor:
             return {}
         return dict(labels) if isinstance(labels, dict) else {}
 
+    def inspect_json(self, target):
+        """Full `docker inspect` object of one container; None if absent or
+        unreadable (task 03)."""
+        rc, stdout, _stderr = self._run(["inspect", str(target)])
+        if rc != 0:
+            return None
+        try:
+            rows = json.loads(stdout)
+            row = rows[0] if isinstance(rows, list) else rows
+        except (TypeError, ValueError, IndexError):
+            return None
+        return row if isinstance(row, dict) else None
+
+    def ps_on_network(self, network):
+        """Containers attached to one network, `docker ps -a` NDJSON rows
+        (task 03). Raises ExecutorError when the listing fails."""
+        rc, stdout, _stderr = self._run(
+            ["ps", "-a", "--filter", "network=%s" % network, "--format", "{{json .}}"])
+        if rc != 0:
+            raise ExecutorError("docker ps failed for network %s" % network)
+        rows = []
+        for line in str(stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+        return rows
+
+    def recheck_target(self, name):
+        """TOCTOU membership re-check inside the seam (raises like exec)."""
+        if self._recheck is not None:
+            self._recheck(str(name))
+
     def _never_started(self, cid):
         rc, stdout, _stderr = self._run(["inspect", "-f", "{{.State.StartedAt}}", str(cid)])
         return rc == 0 and str(stdout).strip().startswith(_NEVER_STARTED)

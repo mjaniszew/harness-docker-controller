@@ -28,11 +28,14 @@ def _append(path, obj):
         os.fsync(fh.fileno())
 
 
-def write_last_good(path, tag, digest, ts=None):
-    """Append the {tag, digest, ts} record BEFORE any cutover (SS8.6)."""
+def write_last_good(path, tag, digest, ts=None, event=None):
+    """Append the {tag, digest, ts[, event]} record BEFORE any cutover (SS8.6)."""
     if ts is None:
         ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    _append(path, {"tag": str(tag), "digest": str(digest), "ts": float(ts)})
+    rec = {"tag": str(tag), "digest": str(digest), "ts": float(ts)}
+    if event:
+        rec["event"] = str(event)
+    _append(path, rec)
 
 
 def read_last_good(path):

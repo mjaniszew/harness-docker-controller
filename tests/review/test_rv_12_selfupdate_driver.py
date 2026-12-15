@@ -88,7 +88,8 @@ def test_inflight_marker_set_then_cleared(tmp_path):
     assert {"inflight": True}.items() <= lines[0].items(), lines
     assert read_inflight(path) is False
     assert read_last_good(path)["tag"] == "bob-the-agent:v1"
-    assert lines[-1].get("event") == "update-done", lines
+    assert [l for l in lines if "tag" in l][-1].get("event") == "update-done", lines
+    assert lines[-1].get("inflight") is False, lines
 
 
 def test_pull_only_when_image_missing(tmp_path):

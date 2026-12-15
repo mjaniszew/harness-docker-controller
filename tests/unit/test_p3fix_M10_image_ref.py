@@ -28,11 +28,20 @@ from tests.fakes import RecordingSupervisorFactory
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 
+
+# task 03 (RV-08): an image deploy pins [compose] agent_service, which must be
+# a service of the pinned project -> a compliant compose file with it
+_COMPOSE = (
+    "services:\n  bob-the-agent:\n    image: bob-the-agent:1.0.3\n    networks: [testnet]\n"
+    "networks:\n  testnet:\n    external: true\n"
+)
+
 def _make_api(tmp, executor=None, contract=False, image_allow=("bob-the-agent",)):
     from dockerctl.api import Api
     from dockerctl.config import ArgvRules
     from dockerctl.jobs import JobRegistry
 
+    (pathlib.Path(tmp) / "compose.yaml").write_text(_COMPOSE)
     cfg = SimpleNamespace(
         server=SimpleNamespace(state_dir=str(tmp)),
         networks=SimpleNamespace(operable=("testnet",)),

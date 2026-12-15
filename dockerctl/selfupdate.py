@@ -1,53 +1,42 @@
-"""Self-update driver (design SS8.6): record-last-good -> staged recreate
-with health-gated rollback, driven through the single runner seam; plus the
-watchdog decision logic + recreate argv (SS8.7). Stdlib only.
+"""Self-update driver (design SS8.6, fixed in task 03 / RV-12).
 
-Ordering contract (FakeExecutor-recorded, RED rows 17-21):
-  1. docker tag <current> bob-the-agent:last-good   (FIRST docker call, row 18)
-  2. digest lookup (docker image inspect -f {{.Id}} <current>) + state append
-  3. docker pull <image>
-  4. compose up -d (override pins the cutover image)
-  5. inspect health (engine signal, never a TCP probe)
-       unhealthy OR unverifiable -> rollback: compose up -d pinned
-         last-good; re-inspect (rollbacks are fail-closed, P3 review
-         major 5: a failed rollback `up` rc raises after the rollback
-         event is recorded)
-       healthy   -> success
-  Bare ':latest' ref -> ImageRefError (image_not_allowed) BEFORE anything runs.
+Protocol (every docker argv goes through the runner seam WITHOUT a leading
+"docker"; the runner/executor prepends it):
+  1. inspect -f {{.Config.Image}} <target>       -> the RUNNING image
+  2. tag <running> <repo-of-running>:last-good   (rollback point; stays in
+                                                  the allowlisted repo)
+  3. image inspect -f {{.Id}} <running>          -> digest
+     last-good.jsonl: {"inflight": true} + {"tag","digest","ts"}
+  4. image inspect <new>; pull <new> ONLY if missing (local tags work)
+  5. override pinning <agent_service> to <new>, then
+     compose ... -f override up -d --no-deps --force-recreate <svc>
+  6. poll health: inspect -f '{{if .State.Health}}...{{else}}none{{end}}'
+       starting -> keep polling (poll_s) until healthy / unhealthy /
+       none / health_timeout_s deadline
+       healthy                  -> success (event update-done)
+       anything else            -> FAIL-CLOSED rollback: override pinning
+                                   <repo>:last-good, up, poll again
+                                   (event rollback)
+  7. {"inflight": false} - always cleared at the end.
 
-Cutover verdict semantics (P3 review major 6, binding): the health gate
-is FAIL-CLOSED. ONLY a verified-healthy signal (verdict True) completes
-the update; an UNVERIFIABLE signal (verdict None: inspect failed or
-carried no Health payload) also rolls back to the recorded last-good
-instead of declaring "update-done-unverified" on the new image. The
-"honest in-flight window" alternative was rejected: leaving an update
-in-flight on an unverifiable signal would silently disable the watchdog
-backstop (SS8.7 row 24) without ever converging. The watchdog (SS8.7)
-remains the backstop for the re-pinned last-good, and the state file
-records the rollback event. References: P3 review major 6, plan row 20,
-design SS8.6.
-
-Canned-result contract (FakeExecutor-style runners carrying _results):
-compose up calls are answered (0,'','') WITHOUT consuming a canned slot; the
-ps -q lookup consumes the next slot (its canned stdout names the inspected
-container); plain docker calls (tag/pull/inspect) consume slots in order.
-Runners WITHOUT canned results are always delegated directly.
-
-Wiring status (P3 review major 4, documented deviation): SelfUpdateDriver
-ships as an unwired library in P3. The daemon deploy path is /v1/compose
-(up-with-image, confirm-gated, compose-layer image validation); the full
-SS8.6 retag/digest/state/health protocol in this module is exercised by
-tests only. Wiring it behind a daemon route is deferred to P4 pending plan
-sign-off — this note is the deviation record required by the review.
+last-good.jsonl (JSONL, append-only; consumed by the watchdog, task 05):
+  {"inflight": true|false, "ts": "<iso>"}
+  {"tag": "<image>", "digest": "<id>", "ts": <epoch>, "event": "update-started|update-done|rollback"}
+The last line with "tag" is the last-good image record.
 """
 
 import datetime
 import json
 import os
+import re
+import time
 
 from .executor import _split_image
 
-LAST_GOOD_TAG = "bob-the-agent:last-good"
+LAST_GOOD_SUFFIX = "last-good"
+LAST_GOOD_TAG = "bob-the-agent:last-good"  # legacy default-service name
+DEFAULT_AGENT_SERVICE = "bob-the-agent"
+_HEALTH_FMT = "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
 
 
 class SelfUpdateError(Exception):
@@ -69,40 +58,54 @@ def _norm(res):
     return (res[0], res[1], res[2])
 
 
-def _compose_prefix(project_dir, compose_files, override=None):
-    argv = ["compose", "--project-directory", str(project_dir)]
-    for name in compose_files or ():
-        argv.extend(["-f", os.path.join(str(project_dir), str(name))])
-    if override:
-        argv.extend(["-f", str(override)])
-    return argv
-
-
 def _now_ts():
     return datetime.datetime.now(datetime.timezone.utc).timestamp()
 
 
-def _append_state(path, tag, digest, ts=None, event=None):
-    from .statefile import write_last_good, set_inflight
-    if ts is None:
-        ts = _now_ts()
-    if event == "update-started":
-        set_inflight(path)
-    write_last_good(path, tag, digest, ts)
-    return True
+def sanitize_image_filename(image):
+    """Filesystem-safe token for an image ref (registry/repo:tag)."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(image))[:120] or "image"
+
+
+def write_override(directory, service, image):
+    """Write <directory>/override-<sanitized image>.yaml (0640) pinning
+    <service> to <image>; returns the path."""
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "override-%s.yaml" % sanitize_image_filename(image))
+    body = "services:\n  %s:\n    image: %s\n" % (service, image)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(path + ".tmp", 0o640)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def last_good_tag_for(image):
+    repo, _tag = _split_image(image)
+    return "%s:%s" % (repo, LAST_GOOD_SUFFIX)
 
 
 class SelfUpdateDriver:
-    """Drives the SS8.6 protocol with every docker/compose argv recorded
-    into runner.calls (FakeExecutor-verifiable ordering)."""
+    """Drives the protocol above; every argv is recorded by the runner."""
 
     def __init__(self, runner, state_path, project_dir,
-                 compose_files=("compose.yaml",), digest_lookup=True):
+                 compose_files=("compose.yaml",), digest_lookup=True,
+                 agent_service=DEFAULT_AGENT_SERVICE, target=None, override_dir=None,
+                 health_timeout_s=180.0, poll_s=2.0, sleep=None, clock=None, log=None):
         self._runner = runner
         self._state_path = str(state_path)
         self._project_dir = str(project_dir)
         self._compose_files = tuple(compose_files or ("compose.yaml",))
         self._digest_lookup = bool(digest_lookup)
+        self._service = str(agent_service or DEFAULT_AGENT_SERVICE)
+        self._target = str(target or self._service)
+        self._override_dir = str(override_dir or os.path.dirname(self._state_path) or ".")
+        self._health_timeout_s = float(health_timeout_s)
+        self._poll_s = float(poll_s)
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._clock = clock if clock is not None else time.monotonic
+        self._log = log if log is not None else (lambda msg: None)
 
     # ---- guards ----
 
@@ -110,173 +113,116 @@ class SelfUpdateDriver:
         repo, tag = _split_image(image)
         if not repo or not tag:
             raise ImageRefError(
-                "image %r must carry an explicit immutable tag (bare :latest rejected)"
-                % (image,)
-            )
+                "image %r must carry an explicit immutable tag (bare :latest rejected)" % (image,))
         if str(tag).lower() == "latest":
-            raise ImageRefError(
-                "image %r is a bare :latest ref (deploy guardrail SS8.6 (a))"
-                % (image,)
-            )
+            raise ImageRefError("image %r is a bare :latest ref (deploy guardrail SS8.6 (a))" % (image,))
         return repo, str(tag)
 
     # ---- runner plumbing ----
 
-    def _canned_left(self):
+    def _run(self, argv, timeout_s=None):
+        argv = [str(t) for t in argv]
         try:
-            return bool(getattr(self._runner, "_results", None))
-        except Exception:
-            return False
-
-    def _run(self, argv, timeout_s=None, action=None):
-        """Recorded + delegated docker call honoring the canned-result
-        contract (see module docstring)."""
-        res = tuple(self._runner(argv, timeout_s=timeout_s))
+            res = tuple(self._runner(argv, timeout_s=timeout_s))
+        except TypeError:
+            res = tuple(self._runner(argv))
         return _norm(res)
 
-    def _compose(self, action, trailing, timeout_s, override_extra=None):
-        argv = ["docker"] + _compose_prefix(self._project_dir, self._compose_files)
-        if override_extra:
-            argv.extend(["-f", override_extra])
-        argv.append(action)
-        argv.extend(trailing)
-        return self._run(argv, timeout_s, action=action)
+    def _state(self, tag, digest, event):
+        from .statefile import write_last_good
+        write_last_good(self._state_path, tag, digest, _now_ts(), event=event)
 
-    def _compose_ps_target(self, timeout_s=None):
-        """The inspected cutover target: the pinned project's agent service
-        container (compose ps is NOT popped to the engine — the canon has
-        no ps slot; a static name keeps the recorded-call canon 1:1)."""
-        return "bob-the-agent"
+    def _compose_up(self, override, timeout_s):
+        argv = ["compose", "--project-directory", self._project_dir]
+        for name in self._compose_files:
+            argv += ["-f", os.path.join(self._project_dir, name)]
+        argv += ["-f", override, "up", "-d", "--no-deps", "--force-recreate", self._service]
+        return self._run(argv, timeout_s)
 
-    def _inspect_healthy(self, target):
-        """Three-valued: None = health signal UNAVAILABLE (inspect failed or
-        carried no Health payload); True = explicit healthy; False =
-        explicit unhealthy/failing. The cutover gate is FAIL-CLOSED
-        (P3 review major 6): only an EXPLICIT healthy reading completes
-        the update; an unverifiable signal rolls back to the recorded
-        last-good (health_known=False) instead of declaring success, and
-        the watchdog (SS8.7) remains the backstop over the re-pinned
-        last-good — the compose healthcheck (start_period 120 s,
-        retries 3) is still the engine-side authority."""
-        rc, out, _err = self._run(["inspect", target], timeout_s=30)
-        if rc != 0:
-            return None
-        try:
-            payload = json.loads(out)
-            status = ((payload[0].get("State") or {}).get("Health") or {}).get("Status")
-        except (TypeError, ValueError, IndexError, KeyError, AttributeError):
-            return None
-        if status is None:
-            return None
-        lowered = str(status).lower()
-        if lowered == "healthy":
-            return True
-        if lowered in ("unhealthy", "failing"):
-            return False
-        return None
-
-    def _override_for(self, image):
-        """Temporary host-owned override pinning the service image (SS8.6).
-        The filename embeds the pinned tag so the recorded compose argv
-        itself proves WHICH image the recreate pinned (auditability)."""
-        # POSIX filenames allow ':': keep the tag verbatim so the recorded
-        # compose argv itself proves WHICH image the recreate pinned.
-        path = os.path.join(
-            os.path.dirname(self._state_path), "override-%s.yaml" % str(image)
-        )
-        body = "services:\n  agent:\n    image: %s\n" % image
-        try:
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(body)
-        except OSError:
-            return None
-        return path
-
-    def _clear_inflight(self):
-        try:
-            from .statefile import clear_inflight
-            clear_inflight(self._state_path)
-        except Exception:
-            pass
+    def _health(self):
+        """Poll until healthy (True) / unhealthy or no healthcheck (False /
+        None) / deadline (None). 'starting' keeps polling."""
+        deadline = self._clock() + self._health_timeout_s
+        while True:
+            rc, out, _err = self._run(["inspect", "-f", _HEALTH_FMT, self._target], 30)
+            status = str(out).strip().lower() if rc == 0 else ""
+            self._log("health: %s" % (status or "inspect-failed"))
+            if status == "healthy":
+                return True
+            if status in ("unhealthy", "failing"):
+                return False
+            if status in ("none", ""):
+                return None
+            if self._clock() >= deadline:
+                return None
+            self._sleep(self._poll_s)
 
     # ---- ordered protocol ----
 
     def self_update(self, image, state_path=None, timeout_s=600):
-        """Full record-last-good -> staged recreate with health-gated
-        rollback; returns {'rolled_back': bool, ...}."""
-        state_path = str(state_path or self._state_path)
-        repo, tag = self._validate_image_ref(image)
-        current = image if tag == "last-good" else "%s:%s" % (repo, tag)
+        from .statefile import clear_inflight, set_inflight
 
-        # 1. retag current -> last-good: the FIRST docker call (row 18)
-        rc, _out, _err = self._run(["tag", current, LAST_GOOD_TAG], timeout_s)
+        if state_path:
+            self._state_path = str(state_path)
+        self._validate_image_ref(image)
+
+        # 1. the RUNNING image is the rollback point
+        rc, out, _err = self._run(["inspect", "-f", "{{.Config.Image}}", self._target], 30)
+        running = str(out).strip()
+        if rc != 0 or not running:
+            raise SelfUpdateError("upstream_error", "cannot read the running image of %s" % self._target)
+        last_good = last_good_tag_for(running)
+        self._log("running image %s -> rollback tag %s" % (running, last_good))
+
+        # 2. tag running -> last-good (FIRST mutating docker call)
+        rc, _out, _err = self._run(["tag", running, last_good], timeout_s)
         if rc != 0:
             raise SelfUpdateError("upstream_error", "docker tag failed; update aborted")
 
-        # 2. digest lookup + state append BEFORE any cutover (row 17)
-        digest = ""
+        # 3. digest + in-flight state BEFORE any cutover
+        digest = "unknown"
         if self._digest_lookup:
-            rc, out, _err = self._run(
-                ["image", "inspect", "-f", "{{.Id}}", current], timeout_s
-            )
-            if rc == 0:
+            rc, out, _err = self._run(["image", "inspect", "-f", "{{.Id}}", running], timeout_s)
+            if rc == 0 and str(out).strip():
                 digest = str(out).strip()
-        _append_state(state_path, current, digest or "unknown", event="update-started")
+        set_inflight(self._state_path)
+        self._state(running, digest, "update-started")
+        try:
+            # 4. pull only when the new image is not present locally
+            rc, _out, _err = self._run(["image", "inspect", "-f", "{{.Id}}", image], timeout_s)
+            if rc != 0:
+                self._log("pulling %s" % image)
+                rc, _out, _err = self._run(["pull", image], timeout_s)
+                if rc != 0:
+                    raise SelfUpdateError("upstream_error", "docker pull failed; cutover aborted")
 
-        # 3. pull the new image (row 19: pull precedes up)
-        rc, _out, _err = self._run(["pull", image], timeout_s)
-        if rc != 0:
-            raise SelfUpdateError("upstream_error", "docker pull failed; cutover aborted")
+            # 5. staged recreate of the agent service pinned to the new image
+            override = write_override(self._override_dir, self._service, image)
+            self._log("recreate %s with %s" % (self._service, image))
+            rc, _out, err = self._compose_up(override, timeout_s)
+            verdict = self._health() if rc == 0 else False
+            if verdict is True:
+                self._state(running, digest, "update-done")
+                self._log("update-done: %s healthy" % image)
+                return {"rolled_back": False, "image": image, "tag": running,
+                        "last_good": last_good, "health_known": True}
 
-        # 4. staged recreate: compose up -d (runner records the argv)
-        rc, out, err = self._compose(
-            "up", ["-d"], timeout_s, override_extra=self._override_for(image)
-        )
-        if rc != 0:
-            raise SelfUpdateError(
-                "upstream_error", "compose up failed: rc=%s %r" % (rc, str(err)[:200])
-            )
-
-        # 5. health gate via docker inspect (engine signal; no TCP probe)
-        verdict = self._inspect_healthy(self._compose_ps_target(timeout_s))
-        if verdict is True:
-            # verified healthy cutover ONLY (P3 review major 6)
-            self._clear_inflight()
-            _append_state(state_path, current, digest or "unknown", event="update-done")
-            return {
-                "rolled_back": False,
-                "image": image,
-                "tag": current,
-                "health_known": True,
-            }
-        # verdict False (explicit unhealthy) OR None (unverifiable) BOTH
-        # roll back: fail-closed (P3 review major 6). An unverifiable
-        # cutover signal never declares success on the broken-unknown
-        # image; the watchdog (SS8.7) remains the backstop afterwards.
-        # rollback: up -d pinned to the recorded last-good (row 20); the
-        # `up` return value is checked (P3fix major 5): a FAILED rollback
-        # up is a fail-closed verdict — the rollback event is still
-        # appended, then the driver raises instead of faking success.
-        override = self._override_for(LAST_GOOD_TAG)
-        rc_rb, _out, _err = self._compose("up", ["-d"], timeout_s, override_extra=override)
-        rolled = self._inspect_healthy(self._compose_ps_target(timeout_s))
-        self._clear_inflight()
-        _append_state(state_path, LAST_GOOD_TAG, digest or "unknown", event="rollback")
-        if rc_rb != 0:
-            raise SelfUpdateError(
-                "upstream_error", "rollback compose up failed (rc=%s)" % rc_rb
-            )
-        if rolled is False:
-            raise SelfUpdateError(
-                "upstream_error",
-                "rollback to last-good is also unhealthy (watchdog backstop)",
-            )
-        return {
-            "rolled_back": True,
-            "image": image,
-            "tag": LAST_GOOD_TAG,
-            "health_known": rolled is True,
-        }
+            # 6. FAIL-CLOSED rollback to the recorded last-good
+            self._log("cutover not healthy (%s); rolling back to %s" % (verdict, last_good))
+            override = write_override(self._override_dir, self._service, last_good)
+            rc_rb, _out, _err = self._compose_up(override, timeout_s)
+            rolled = self._health() if rc_rb == 0 else False
+            self._state(last_good, digest, "rollback")
+            self._log("rollback: %s (health=%s)" % (last_good, rolled))
+            if rc_rb != 0:
+                raise SelfUpdateError("upstream_error", "rollback compose up failed (rc=%s)" % rc_rb)
+            if rolled is False:
+                raise SelfUpdateError("upstream_error",
+                                      "rollback to last-good is also unhealthy (watchdog backstop)")
+            return {"rolled_back": True, "image": image, "tag": last_good,
+                    "last_good": last_good, "health_known": rolled is True}
+        finally:
+            clear_inflight(self._state_path)
 
 
 # Task 08 (RV-26): the Python watchdog decision model (WATCHDOG,

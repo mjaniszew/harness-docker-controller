@@ -134,7 +134,8 @@ def _full(tmp_path, scope=None, health=("healthy",)):
     (tmp_path / "compose.yaml").write_text(CLEAN_COMPOSE)
     eng = FakeEngine(health=health)
     ex = DockerExecutor(runner=eng, argv_allowlist=["bob-the-agent"])
-    api = make_api(tmp_path, executor=ex, scope=scope)
+    api = make_api(tmp_path, executor=ex, scope=scope,
+                   ring_buffer_bytes=65536, total_buffered_bytes=1 << 22)
     api.self_restart_delay_s = 0.0
     return api, ex, eng
 

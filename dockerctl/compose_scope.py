@@ -219,7 +219,7 @@ def networks_within_operable(parsed, operable, action="build"):
 
 
 def compose_cli_argv(action, compose_file, pinned_dir, extra_files=(), image=None,
-                     pull=False, agent_project_dir=None, timeout_s=None):
+                     pull=False, agent_project_dir=None, timeout_s=None, service=None):
     """The ONE compose argv shape (plan row 7): the `compose` subcommand
     FIRST (the API layer prepends only `docker`), --project-directory
     ALWAYS the pinned host path; compose files passed as basenames
@@ -244,6 +244,11 @@ def compose_cli_argv(action, compose_file, pinned_dir, extra_files=(), image=Non
             # bool True and "always" both mean the policy pull (the API maps
             # body["pull"] through bool() before calling this builder).
             argv.append("always" if str(pull).lower() != "missing" else "missing")
+        if service:
+            # task 03: recreate ONE service of the pinned project
+            argv.extend(["--no-deps", "--force-recreate", str(service)])
+    elif service and action in ("restart", "logs", "build"):
+        argv.append(str(service))
     return argv
 
 

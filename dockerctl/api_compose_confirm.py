@@ -11,6 +11,7 @@ shape. The compose job argv is recorded through the single Executor seam
 import json
 import math
 import os
+import re
 import uuid
 
 from . import miniyaml
@@ -32,6 +33,7 @@ from .compose_scope import (
     validate_image_ref,
 )
 from .gate import TOKEN_TTL_S, IntentStore
+from .selfupdate import write_override
 from .middleware import RateLimited, Response
 from .api import ApiError
 
@@ -115,8 +117,13 @@ class ApiComposeConfirm:
 
     def _compose(self, ctx, record, identity):
         self._limit_control(record, identity)
-        body = self._body(ctx)
+        return self._compose_flow(record, identity, self._body(ctx))
 
+    def _compose_flow(self, record, identity, body, expect_project=None):
+        """The ONE compose pipeline (also used by POST
+        /v1/containers/{name}/recreate, task 03): input checks -> image ref
+        -> override (RV-08) -> resolved-model validation (task 07) -> gate ->
+        execute."""
         try:
             # 1. action enum (row 9)
             action = validate_action(body.get("action"))
@@ -136,6 +143,10 @@ class ApiComposeConfirm:
             raise ApiError(status, exc.code, str(exc))
 
         has_image = body.get("image") is not None
+        service = body.get("service")
+        if service is not None and (not isinstance(service, str)
+                                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", service)):
+            raise ApiError(400, "invalid_argument", "service must be a compose service name")
 
         # 4. deploy image ref (bare :latest ban, SS8.6 (a)). MAJOR 10: the
         #    compose-layer ref validation runs UNCONDITIONALLY (executor-None
@@ -152,10 +163,33 @@ class ApiComposeConfirm:
                 except Exception as exc:
                     raise ApiError(400, "image_not_allowed", str(exc))
 
+        # 4b. RV-08: the deploy override (0640, sanitized name) pinning the
+        #     image on the target service is WRITTEN before validation and
+        #     is part of the validated model.
+        override = None
+        override_service = None
+        image = None
+        if has_image:
+            image = str(body.get("image") or "").strip()
+            override_service = service or str(
+                getattr(self._cfg.compose, "agent_service", "bob-the-agent") or "bob-the-agent")
+            override = write_override(self._compose_state_dir(), override_service, image)
+
         # 5. task 07 (RV-03): resolve + validate the WHOLE compose model
         #    BEFORE the gate and the executor, for every action. A refused
         #    model never creates an approval intent.
-        model = self._compose_model(pinned_dir, validated_file)
+        model = self._compose_model(pinned_dir, validated_file, override=override,
+                                    override_service=override_service, override_image=image)
+        services = (model.get("services") or {}) if isinstance(model, dict) else {}
+        if expect_project is not None and str(model.get("name") or "") != str(expect_project):
+            raise ApiError(403, "not_compose_service",
+                           "container belongs to compose project %r, not the pinned project" % expect_project,
+                           fields={"project": expect_project})
+        for svc in (service, override_service):
+            if svc is not None and svc not in services:
+                raise ApiError(403, "not_compose_service",
+                               "service %r is not part of the pinned compose project" % svc,
+                               fields={"service": svc})
         try:
             validate_compose_model(
                 model,
@@ -175,7 +209,8 @@ class ApiComposeConfirm:
         #    The intent/token payload binds the digest + a service summary.
         kind = classify_action(action, has_image=has_image,
                                digest_approved=(digest == self._approved_digest()))
-        payload = {k: body.get(k) for k in ("action", "project", "compose_file", "image", "pull") if k in body}
+        payload = {k: body.get(k) for k in ("action", "project", "compose_file", "image", "pull", "service")
+                   if k in body}
         payload["model_digest"] = digest
         payload["services"] = model_summary(model)
         gated = kind == "dangerous"
@@ -195,6 +230,7 @@ class ApiComposeConfirm:
         # 7. execute through the single Executor seam (recorded argv)
         resp = self._compose_execute(
             record, identity, action, validated_file, pinned_dir, body, has_image,
+            override=override, service=service,
         )
         if gated and action in ("up", "build") and resp.status == 202:
             self._store_approved_digest(digest)
@@ -213,13 +249,20 @@ class ApiComposeConfirm:
         if self._executor is not None:
             self._executor.validate_image(image)
 
-    def _compose_model(self, pinned_dir, compose_file):
+    def _compose_state_dir(self):
+        state_dir = str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl"))
+        return os.path.join(state_dir, "compose")
+
+    def _compose_model(self, pinned_dir, compose_file, override=None,
+                       override_service=None, override_image=None):
         """Production: the model resolved by `docker compose config` through
-        the executor seam. Without an executor (tests): the local parse,
-        normalized to the same shape. Errors never echo compose stderr."""
+        the executor seam (with the deploy override, when any). Without an
+        executor (tests): the local parse, normalized to the same shape and
+        patched with the override image. Errors never echo compose stderr."""
         if self._executor is not None:
+            files = [compose_file] + ([override] if override else [])
             try:
-                return self._executor.compose_config(pinned_dir, [compose_file])
+                return self._executor.compose_config(pinned_dir, files)
             except Exception:
                 raise ApiError(
                     400, COMPOSE_FILE_UNREADABLE,
@@ -230,7 +273,10 @@ class ApiComposeConfirm:
             doc = self._read_compose_doc(pinned_dir, compose_file)
         except ComposeScopeError as exc:
             raise ApiError(400, exc.code, str(exc))
-        return normalize_local_model(doc, pinned_dir)
+        model = normalize_local_model(doc, pinned_dir)
+        if override_service and override_service in model.get("services", {}):
+            model["services"][override_service]["image"] = override_image
+        return model
 
     def _approved_digest_path(self):
         state_dir = str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl"))
@@ -314,7 +360,7 @@ class ApiComposeConfirm:
         return doc
 
     def _compose_execute(self, record, identity, action, compose_file,
-                         pinned_dir, body, has_image):
+                         pinned_dir, body, has_image, override=None, service=None):
         """The compose job: argv built ONLY from module-level pins; recorded
         through the single Executor seam and streamed via the job pipeline."""
         # MAJOR 7 fix: compose_ops_per_min enforcement. This hook fires at
@@ -345,18 +391,12 @@ class ApiComposeConfirm:
             if timeout_s <= 0:
                 raise ApiError(400, "invalid_argument", "timeout_s must be positive")
             timeout_s = min(timeout_s, 3600.0)
-        override = None
-        if has_image:
-            override = os.path.join(
-                str(getattr(self._cfg.server, "state_dir", "/var/lib/dockerctl")),
-                "override-%s.yaml" % body.get("image"),
-            )
         # P3-fix blocker 1: the pull pair lives INSIDE compose_cli_argv now
         # (single argv shape; no API-level append to avoid duplicates).
         argv = compose_cli_argv(
             action=action, compose_file=compose_file, pinned_dir=pinned_dir,
             extra_files=([override] if override else ()),
-            pull=pull,
+            pull=pull, service=service,
         )
         # task 08 (RV-25): compose jobs go through the single Executor seam
         # (recorded in executor.calls) and the same memory admission as exec

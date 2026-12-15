@@ -374,10 +374,13 @@ misses a code.
 | `scope_denied` | 403 | target/network/compose file outside the configured scope |
 | `source_network_denied` | 403 | peer is not a member of an accept_from network (pre-auth) |
 | `container_not_found` | 404 | target container absent from the engine |
+| `self_target_required` | 403 | the caller's container could not be resolved from its peer IP |
+| `not_compose_service` | 403 | container/service is not part of the pinned compose project |
 | `not_found` | 404 | unknown route or job (or another identity's job) |
 | `buffer_lost` | 410 | requested stream offset already evicted; fields.frontier |
 | `rate_limited` | 429 | rate limit exceeded; fields.retry_after_s |
 | `internal_error` | 500 | unexpected daemon failure (also job spawn failure) |
+| `container_op_failed` | 503 | a docker lifecycle operation (rm) failed |
 | `daemon_busy` | 503 | job buffer memory bound exhausted |
 | `executor_unavailable` | 503 | daemon has no docker executor for this operation |
 | `network_inspect_failed` | 503 | network membership could not be verified (fail-closed) |

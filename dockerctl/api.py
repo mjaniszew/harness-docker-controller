@@ -49,7 +49,7 @@ class ApiError(Exception):
 
 
 # Task 02 (RV-18): dockerctl-owned run containers + /v1/run input bounds.
-_OWNED_RUN_RE = r"dockerctl-run-[0-9a-f]{8}"
+_OWNED_RUN_RE = r"dockerctl-(?:run-[0-9a-f]{8}|sbx-[a-z0-9][a-z0-9-]{0,23})"
 _OWNER_LABEL = "dockerctl.owner"
 _OWNER_VALUE = "dockerctl"
 _ENV_KEY_RE = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
@@ -94,6 +94,19 @@ class _RunHandle:
             if err:
                 self.ring_err.write(err)
                 self.bytes_err += len(err)
+
+    def append(self, text, stream="stdout"):
+        """Incremental progress output (self-update job log lines)."""
+        data = str(text).encode("utf-8", "replace")
+        if not data:
+            return
+        with self._lock:
+            if stream == "stderr":
+                self.ring_err.write(data)
+                self.bytes_err += len(data)
+            else:
+                self.ring_out.write(data)
+                self.bytes_out += len(data)
 
     def finish(self, exit_code=None):
         self.duration_ms = int((time.monotonic() - self._t0) * 1000)
@@ -141,8 +154,9 @@ def _name_ok(container):
 
 
 from .api_compose_confirm import ApiComposeConfirm  # noqa: E402  (P3 mixin)
+from .api_containers import ApiContainers  # noqa: E402  (task 03 mixin)
 
-class Api(ApiComposeConfirm):
+class Api(ApiContainers, ApiComposeConfirm):
     """Dispatches /v1/* after the middleware gate/auth; all errors shaped."""
 
     _ring_cls = RingBuffer      # mixin access
@@ -261,6 +275,10 @@ class Api(ApiComposeConfirm):
             return self._compose(ctx, record, identity)
         if len(parts) == 2 and parts == ["v1", "confirm"] and method == "POST":
             return self._confirm(ctx, record, identity)
+        if parts[:2] in (["v1", "containers"], ["v1", "self"]):
+            resp = self._containers_dispatch(ctx, record, identity, parts, method)
+            if resp is not None:
+                return resp
         raise ApiError(404, "not_found", "no such endpoint")
 
     def _body(self, ctx):

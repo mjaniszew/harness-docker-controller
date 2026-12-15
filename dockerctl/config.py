@@ -46,7 +46,8 @@ SECTIONS = {
         "watch_interval_s",
     },
     "containers": None,  # free-form: name -> anchored regex
-    "compose": {"pinned_project_dir", "compose_files", "bind_allow"},
+    "compose": {"pinned_project_dir", "compose_files", "bind_allow", "agent_service",
+                "health_timeout_s"},
     "images": {"allow"},
     "argv_rules": {"exact", "prefix"},
     # task 02: optional limits for dockerctl-created (/v1/run) containers;
@@ -358,7 +359,8 @@ def _build_containers(parser):
 
 def _build_compose(parser):
     if not parser.has_section("compose"):
-        return SimpleNamespace(pinned_project_dir="", compose_files=[], bind_allow=[])
+        return SimpleNamespace(pinned_project_dir="", compose_files=[], bind_allow=[],
+                               agent_service="bob-the-agent", health_timeout_s=180)
     raw = dict(parser["compose"])
     _check_keys("compose", parser)
     pinned = str(raw.get("pinned_project_dir", "")).strip()
@@ -371,10 +373,20 @@ def _build_compose(parser):
                 "(/, /etc, /proc, /sys, /dev, /run, /var/run, /var/lib/docker, docker.sock ...)"
                 % entry
             )
+    agent_service = str(raw.get("agent_service", "bob-the-agent")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", agent_service):
+        raise ConfigError("[compose] agent_service %r is not a valid service name" % agent_service)
+    health_timeout_s = 180
+    if "health_timeout_s" in raw:
+        health_timeout_s = _as_int("compose", "health_timeout_s", raw["health_timeout_s"])
+        if health_timeout_s < 10:
+            raise ConfigError("[compose] health_timeout_s must be >= 10")
     return SimpleNamespace(
         pinned_project_dir=pinned,
         compose_files=_split_multi(raw.get("compose_files", "")),
         bind_allow=bind_allow,
+        agent_service=agent_service,
+        health_timeout_s=health_timeout_s,
     )
 
 

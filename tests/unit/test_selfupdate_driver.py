@@ -73,95 +73,97 @@ def test_selfupdate_rejects_bare_latest(tmp_path):
     assert not (tmp_path / "last-good.jsonl").exists()
 
 
+# Task 03 (RV-12, intentional rewrite): the protocol now reads the RUNNING
+# image first, tags IT as <repo>:last-good, pulls only when the new image is
+# missing, recreates only the agent service and POLLS health. The rows below
+# keep their original intent on the fixed protocol.
+class ScriptRunner:
+    """Task 03: verb-scripted runner for the fixed SelfUpdateDriver protocol
+    (running image via inspect -f Config.Image, health via inspect -f
+    State.Health; compose argv carries no leading 'docker')."""
+
+    def __init__(self, running="bob-the-agent:1.0.3", health=("healthy",), up_rc=(0,),
+                 new_present=False):
+        self.calls = []
+        self.running = running
+        self.health = list(health)
+        self.up_rc = list(up_rc)
+        self.new_present = new_present
+
+    def __call__(self, argv, timeout_s=None):
+        argv = [str(t) for t in argv]
+        self.calls.append(argv)
+        if argv[:1] == ["inspect"] and "{{.Config.Image}}" in argv:
+            return (0, self.running + "\n", "")
+        if argv[:1] == ["inspect"]:
+            status = self.health.pop(0) if len(self.health) > 1 else self.health[0]
+            return (0, status + "\n", "")
+        if argv[:2] == ["image", "inspect"]:
+            if argv[-1] == self.running or self.new_present:
+                return (0, "sha256:digest\n", "")
+            return (1, "", "No such image")
+        if argv[:1] == ["compose"]:
+            rc = self.up_rc.pop(0) if len(self.up_rc) > 1 else self.up_rc[0]
+            return (rc, "", "" if rc == 0 else "compose failed")
+        return (0, "", "")
+
+
+def _sdriver(runner, tmp_path, **kw):
+    return SelfUpdateDriver(runner=runner, state_path=str(tmp_path / "last-good.jsonl"),
+                            project_dir="/host/opt/data/projects/bob-the-agent",
+                            compose_files=("compose.yaml",), sleep=lambda s: None, **kw)
+
+
 def test_selfupdate_retags_last_good_first(tmp_path):
-    """Row 18: retag current running image to bob-the-agent:last-good FIRST
-    docker call (before pull, before up, before everything)."""
-    rec = Recorder()
-    drv = _driver(rec, tmp_path)
-    drv.self_update(image="bob-the-agent:1.0.4", state_path=str(tmp_path / "last-good.jsonl"))
-    first = rec.calls[0]
-    assert first[0] == "tag"
-    assert LAST_GOOD_TAG in first
+    """Row 18: the first MUTATING call retags the RUNNING image as last-good."""
+    r = ScriptRunner()
+    _sdriver(r, tmp_path).self_update(image="bob-the-agent:1.0.4")
+    mutating = [c for c in r.calls if c[:1] != ["inspect"] and c[:2] != ["image", "inspect"]]
+    assert mutating[0] == ["tag", "bob-the-agent:1.0.3", LAST_GOOD_TAG], r.calls
 
 
 def test_selfupdate_writes_state_before_cutover(tmp_path):
-    """Row 17: the {tag,digest,ts} record is ON DISK before the pull/up
-    mutating sequence (FakeExecutor ordering: state write first).
-    Migration (P3 review major 6): fail-closed rollback on unverifiable
-    inspect makes the tail the last-good rollback record; the row-17
-    assertion is now on the cutover pre-record."""
-    rec = Recorder()
-    drv = _driver(rec, tmp_path)
-    drv.self_update(image="bob-the-agent:1.0.4", state_path=str(tmp_path / "last-good.jsonl"))
-    lines = (tmp_path / "last-good.jsonl").read_text().splitlines()
-    assert lines, "state record missing"
-    # cutover pre-record written BEFORE any mutating call (row 17 core intent)
-    matched = [json.loads(l) for l in lines if json.loads(l).get("tag") == "bob-the-agent:1.0.4"]
-    assert matched, "cutover pre-record with tag bob-the-agent:1.0.4 missing"
-    assert matched[0]["digest"]
-    assert float(matched[0]["ts"]) > 0
-    # fail-closed rollback tail (P3 review major 6): the FINAL state
-    # record is the last-good rollback record, never the broken cutover tag
-    tail = json.loads(lines[-1])
-    assert tail["tag"] == "bob-the-agent:last-good"
+    """Row 17: the {tag,digest,ts} record of the running image is on disk
+    before the cutover; the in-flight marker is set then cleared."""
+    r = ScriptRunner()
+    seen = []
+    orig = r.__call__
+
+    def spy(argv, timeout_s=None):
+        if argv[:1] == ["compose"]:
+            seen.append((tmp_path / "last-good.jsonl").read_text())
+        return orig(argv, timeout_s)
+
+    _sdriver(spy, tmp_path).self_update(image="bob-the-agent:1.0.4")
+    assert seen and '"tag":"bob-the-agent:1.0.3"' in seen[0] and '"inflight":true' in seen[0]
+    tail = [json.loads(l) for l in (tmp_path / "last-good.jsonl").read_text().splitlines()]
+    assert tail[-1] == {"inflight": False, "ts": tail[-1]["ts"]}
 
 
 def test_selfupdate_pull_then_up_order(tmp_path):
-    """Row 19: pull precedes up -d (recorded call order pull, then up)."""
-    rec = Recorder()
-    drv = _driver(rec, tmp_path)
-    drv.self_update(image="bob-the-agent:1.0.4", state_path=str(tmp_path / "last-good.jsonl"))
-    argvs = [" ".join(c) for c in rec.calls]
-    pull_idx = next(i for i, a in enumerate(argvs) if "pull" in a)
-    up_idx = next(i for i, a in enumerate(argvs) if " up" in a or a.startswith("up"))
-    assert pull_idx < up_idx
+    """Row 19: when the new image is missing locally, pull precedes up."""
+    r = ScriptRunner(new_present=False)
+    _sdriver(r, tmp_path).self_update(image="bob-the-agent:1.0.4")
+    verbs = [c[0] for c in r.calls]
+    assert verbs.index("pull") < next(i for i, c in enumerate(r.calls) if c[:1] == ["compose"])
+    r2 = ScriptRunner(new_present=True)
+    _sdriver(r2, tmp_path).self_update(image="bob-the-agent:1.0.4")
+    assert "pull" not in [c[0] for c in r2.calls]
 
 
 def test_selfupdate_unhealthy_triggers_rollback(tmp_path):
-    """Row 20: health-gated rollback via docker inspect - unhealthy cutover
-    -> up -d pinned to last-good; healthy -> success (no rollback up)."""
-    rec = Recorder()
-    # canned inspect: first (new cutover) unhealthy -> forces rollback
-    inspect_unhealthy = json.dumps(
-        [{}]
-    )
-    rec2 = Recorder(
-        results=[
-            (0, "", ""),  # tag (retag)
-            (0, "sha256:c" * 2, ""),  # image inspect digest lookup
-            (0, "", ""),  # pull
-            (0, "", ""),  # up -d (cutover)
-            (0, json.dumps([{"State": {"Health": {"Status": "unhealthy"}}}]), ""),  # inspect new
-            (0, "", ""),  # rollback up -d (pinned last-good)
-            (0, json.dumps([{"State": {"Health": {"Status": "healthy"}}}]), ""),  # inspect rolled-back
-        ]
-    )
-    drv = _driver(rec2, tmp_path)
-    status = drv.self_update(
-        image="bob-the-agent:1.0.5", state_path=str(tmp_path / "last-good.jsonl")
-    )
+    """Row 20: unhealthy cutover -> up pinned to last-good; healthy -> no
+    second up."""
+    r = ScriptRunner(health=("unhealthy", "healthy"))
+    status = _sdriver(r, tmp_path).self_update(image="bob-the-agent:1.0.5")
     assert status["rolled_back"] is True
-    argvs = [" ".join(c) for c in rec2.calls]
-    upcalls = [a for a in argvs if " up" in a or a.startswith("up")]
-    assert len(upcalls) >= 2  # cutover up + rollback up
-    rollback_up = upcalls[-1]
-    assert LAST_GOOD_TAG in rollback_up
-
-    # healthy path: success, NO second up
-    rec3 = Recorder(
-        results=[
-            (0, "", ""),  # tag
-            (0, "sha256:d" * 2, ""),  # digest lookup
-            (0, "", ""),  # pull
-            (0, "", ""),  # up -d
-            (0, json.dumps([{"State": {"Health": {"Status": "healthy"}}}]), ""),  # inspect
-        ]
-    )
-    drv3 = _driver(rec3, tmp_path)
-    status3 = drv3.self_update(
-        image="bob-the-agent:1.0.6", state_path=str(tmp_path / "last-good.jsonl")
-    )
+    ups = [c for c in r.calls if c[:1] == ["compose"]]
+    assert len(ups) == 2
+    assert "image: %s" % LAST_GOOD_TAG in open(ups[-1][ups[-1].index("up") - 1]).read()
+    r3 = ScriptRunner(health=("starting", "healthy"))
+    status3 = _sdriver(r3, tmp_path).self_update(image="bob-the-agent:1.0.6")
     assert status3["rolled_back"] is False
+    assert len([c for c in r3.calls if c[:1] == ["compose"]]) == 1
 
 
 # Task 08 (RV-26): the Python watchdog decision model (WATCHDOG/_WatchdogLogic,

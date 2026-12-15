@@ -85,8 +85,9 @@ def compose_daemon():
     pinned = tmp / "bob-the-agent"
     pinned.mkdir()
     (pinned / "compose.yaml").write_text(
+        # task 03 (RV-08): the service is the [compose] agent_service
         "services:\n"
-        "  agent:\n"
+        "  bob-the-agent:\n"
         "    image: bob-the-agent:1.0.3\n"
         "    networks: [testnet]\n"
         "networks:\n"
