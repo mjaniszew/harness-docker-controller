@@ -1,11 +1,11 @@
-# scenario 05 run from container dctl-e2e-harness at 2026-12-15T15:42:08Z
+# scenario 05 run from container dctl-e2e-harness at 2026-12-15T16:10:02Z
 
 ========================================================================
 == 05 logs tail + follow (follow_timeout_s from ini) for dctl-e2e-target
-== at 2026-12-15T15:42:08Z
+== at 2026-12-15T16:10:02Z
 ========================================================================
 > GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-target&tail=5
->   Authorization: Bearer 365f20...(redacted, len=64)
+>   Authorization: Bearer 81f01b...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "container": "dctl-e2e-target",
@@ -18,11 +18,11 @@
 <   "truncated": false
 < }
 > GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-target&tail=2&follow=1
->   Authorization: Bearer 365f20...(redacted, len=64)
+>   Authorization: Bearer 81f01b...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"event":"chunk","data":"tick 2"}
 < {"event":"chunk","data":"tick 3"}
 < {"event":"end","reason":"timeout"}
--- follow returned after 3.07s
+-- follow returned after 3.10s
 
 RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; follow chunks=2 in 3.1s

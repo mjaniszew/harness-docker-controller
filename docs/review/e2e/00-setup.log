@@ -1,26 +1,27 @@
-[15:42:03] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
-[15:42:04] docker server 29.4.3 / Docker Desktop
-[15:42:04] tmp=/private/tmp/dctl-e2e.Pz1auM
-[15:42:05] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
+[16:09:57] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
+[16:09:57] docker server 29.4.3 / Docker Desktop
+[16:09:58] harness images: v1=137e2cc79dc5 v2=4d4ba9a70462 bad=c070d79bc85f
+[16:09:58] tmp=/private/tmp/dctl-e2e.Phijn4
+[16:09:59] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
 server.crt: OK
-[15:42:05] agent token generated (prefix 365f20..., redacted)
+[16:09:59] agent token generated (prefix 81f01b..., redacted)
  Container dctl-e2e-harness Creating 
  Container dctl-e2e-harness Created 
  Container dctl-e2e-harness Starting 
  Container dctl-e2e-harness Started 
 $ docker ps --filter name=dctl-e2e
-NAMES               IMAGE              STATUS                  NETWORKS
-dctl-e2e-daemon     python:3.13-slim   Up Less than a second   host
-dctl-e2e-harness    python:3.13-slim   Up Less than a second   bob-harness-network
-dctl-e2e-outsider   python:3.13-slim   Up Less than a second   dctl-e2e-other
-dctl-e2e-target     alpine:latest      Up Less than a second   bob-harness-network
+NAMES               IMAGE                 STATUS                                     NETWORKS
+dctl-e2e-daemon     python:3.13-slim      Up Less than a second                      host
+dctl-e2e-harness    dctl-e2e-harness:v1   Up Less than a second (health: starting)   bob-harness-network
+dctl-e2e-outsider   python:3.13-slim      Up Less than a second                      dctl-e2e-other
+dctl-e2e-target     alpine:latest         Up Less than a second                      bob-harness-network
 dctl-e2e-harness ip: bob-harness-network=172.21.0.3 
 dctl-e2e-target ip: bob-harness-network=172.21.0.2 
 dctl-e2e-outsider ip: dctl-e2e-other=172.22.0.2 
-{"ts":"2026-12-15T15:42:06.126316+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
-{"ts":"2026-12-15T15:42:06.189948+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
-{"ts":"2026-12-15T15:42:06.263212+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
-[15:42:06] daemon started; listeners per log above; base url https://172.21.0.1:18443
+{"ts":"2026-12-15T16:10:00.030497+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
+{"ts":"2026-12-15T16:10:00.091839+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
+{"ts":"2026-12-15T16:10:00.115509+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"test_seams":false,"version":"0.1.0"}}
+[16:10:00] daemon started; listeners per log above; base url https://172.21.0.1:18443
 daemon ready
-[15:42:45] scenarios complete
-[15:42:45] cleanup (script rc=0)
+[16:11:18] scenarios complete
+[16:11:18] cleanup (script rc=0)

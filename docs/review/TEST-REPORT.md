@@ -235,3 +235,34 @@ Real Docker e2e: all 21 results PASS.
 | 11a (new) | PASS. The host adds `privileged: true` to the pinned compose file; `up` gets 403 `scope_denied` `{service: harness, key: privileged}` |
 | 11b (new) | PASS. `up` of a never-approved model digest gets 403 `confirm_required` |
 | 08c | PASS. The host-approved `down` still executes, because the token is bound to the unchanged model digest |
+
+## 9. Task 03: container lifecycle and self-update (2026-12-15)
+
+RED (`--runxfail`, before implementing): 9 failed.
+- RV-08 ×2: task-07 artefacts in the old test (token without digest, registry repo not allowlisted).
+- RV-09 ×4: 404 `not_found`.
+- RV-12 ×3: the new image tagged as last-good; `starting` → rollback; `docker` argv prefix.
+
+RV-08 was adapted to the gated flow and DoD tests were added, giving 32 failing tests in the RED commit.
+
+GREEN (throwaway container):
+
+| Run | Result |
+|---|---|
+| `pytest tests`, no docker binary | 376 passed, 0 failed, 3 skipped, 24 xfailed |
+| same with a call-logging `docker` shim | 376 passed; **0 docker calls** |
+
+Real Docker e2e: 39/39 results PASS (scenarios 12–16 are new).
+
+| # | Evidence |
+|---|---|
+| 12a | sandbox `dockerctl-sbx-e2e` created (201), listed `owned: true`, stop job `exited 0`; the host sees it stopped |
+| 12b | DELETE of the sandbox → 200 removed (gone on the host); DELETE of `dctl-e2e-target` → 403 `confirm_required` (still running) |
+| 13 | target restart job `exited 0`; the host sees `StartedAt` change |
+| 14 | `POST /v1/self/restart` → 202 `{container: dctl-e2e-harness, restarting: true}`; the host sees the harness `StartedAt` change; `/health` 200 from the restarted harness |
+| 15 | self-update to `dctl-e2e-harness:v2` with host approval: job `exited 0`, the stream has `update-done`; the harness runs the v2 image id and is healthy |
+| 16 | rollback drill with `:bad` (failing healthcheck): job `exited 1`, the stream shows `starting → unhealthy → rollback → healthy`; the harness runs `dctl-e2e-harness:last-good` (= the v2 id); `last-good.jsonl` has the `rollback` event |
+
+`last-good.jsonl` after the run: inflight → update-started(v1) → update-done → inflight false → inflight → update-started(v2) → rollback(last-good) → inflight false.
+
+Cleanup is clean: all 7 created tags are removed and no sandboxes are left.

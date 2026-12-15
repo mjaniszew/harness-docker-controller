@@ -1,8 +1,8 @@
-# cleanup verification at 2026-12-15T15:42:46Z (script rc=0)
+# cleanup verification at 2026-12-15T16:11:19Z (script rc=0)
 # images pulled by this run (removed): <none>
-# tags created by this run (removed): dctl-e2e-alpine:1 dctl-e2e-alpine:exit3 dctl-e2e-alpine:sleeper
+# tags created by this run (removed): dctl-e2e-alpine:1 dctl-e2e-alpine:exit3 dctl-e2e-alpine:sleeper dctl-e2e-harness:v1 dctl-e2e-harness:v2 dctl-e2e-harness:bad dctl-e2e-harness:last-good
 
-$ docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run-
+$ docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run- --filter name=dockerctl-sbx-
 CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
 
 $ docker network ls --filter name=bob-harness-network --filter name=dctl-e2e
@@ -16,5 +16,5 @@ docker:cli   5fd6981310cf        155MB             0B
 $ docker volume ls --filter name=dctl-e2e
 DRIVER    VOLUME NAME
 
-$ ls -d /private/tmp/dctl-e2e.Pz1auM
-ls: /private/tmp/dctl-e2e.Pz1auM: No such file or directory
+$ ls -d /private/tmp/dctl-e2e.Phijn4
+ls: /private/tmp/dctl-e2e.Phijn4: No such file or directory

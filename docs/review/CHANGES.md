@@ -199,3 +199,40 @@ Operator-facing changes:
 - The first `up` after install needs one host approval.
 - Compose networks must be declared `external`.
 - Binds must be in `bind_allow`.
+
+## Task 03: container lifecycle and self-update (RV-08, RV-09, RV-12), 2026-12-15
+
+Production code changed:
+- `dockerctl/api_containers.py` (new mixin): `GET`/`POST /v1/containers`, `GET`/`DELETE /v1/containers/{name}`, `POST …/start|stop|restart|recreate`, `POST /v1/self/restart`, `POST /v1/self/update` (RUNBOOK section P).
+- `dockerctl/api_compose_confirm.py`: `_compose_flow` is reusable (used by recreate); new `service` field; the deploy override (RV-08) is written 0640 with a sanitized name before validation and is part of the validated model; `expect_project` check.
+- `dockerctl/selfupdate.py`: driver rewritten (RV-12).
+  - The running image becomes `<repo>:last-good`.
+  - Pull happens only when the image is missing.
+  - `--no-deps --force-recreate <agent_service>` through an override.
+  - Health is polled, with fail-closed rollback.
+  - The in-flight marker is set and cleared; events go to `last-good.jsonl`.
+  - Argv has no `docker` prefix.
+  - New `write_override`/`sanitize_image_filename`.
+- `dockerctl/executor.py`: `inspect_json`, `ps_on_network`, `recheck_target`.
+- `dockerctl/compose_scope.py`: `compose_cli_argv(service=)`.
+- `dockerctl/config.py`: `[compose] agent_service`, `health_timeout_s`.
+- `dockerctl/errors.py`: `self_target_required`, `not_compose_service`, `container_op_failed`.
+- `dockerctl/statefile.py`: an optional `event` on records.
+- `dockerctl/api.py`: wiring; the owned pattern now includes `dockerctl-sbx-*`; `_RunHandle.append`.
+
+Tests:
+- RV-08/09/12 markers removed, plus DoD tests.
+- Intentionally changed:
+  - `test_selfupdate_driver`, M5 and M6 rewritten for the fixed protocol (same intents)
+  - M7/M10 and the contract compose fixture now have a real `bob-the-agent` service (the deploy override pins it)
+
+E2E: the harness runs local tags `dctl-e2e-harness:v1|v2|bad` (made with `docker commit`) with a compose healthcheck; new scenarios 12–16.
+
+Docs: RUNBOOK §D rewritten, §J resolved, new §P, §O codes; OVERVIEW; example ini.
+
+Decisions:
+- Sandbox `ttl_s`/auto-remove are deferred (the agent owns the lifetime).
+- Self-update is always confirm-gated.
+- The agent service must define a healthcheck (`none` → rollback).
+
+Housekeeping: the `docker:cli` image I pulled for the task-07 compose-shape probe was removed.

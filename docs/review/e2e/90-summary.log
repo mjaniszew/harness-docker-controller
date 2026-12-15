@@ -3,14 +3,14 @@ RESULT 02: PASS -- statuses=[401, 401, 401] code=unauthorized
 RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True
 RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; follow chunks=2 in 3.1s
-RESULT 06a: PASS -- run accepted status=202 body={'job_id': 'ee387e4da2ce4c10a3258ce406ecce0c', 'container_id': '95047dcdd9ebf94b3fb2cb504cee82b21b5b42548f8f34c9b9d15b749790e58b', 'container': 'dockerctl-run-ee387e4d', 'network': 'bob-harness-network'}
-RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 326}
-RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 336}
+RESULT 06a: PASS -- run accepted status=202 body={'job_id': '2c61d362c4414adeabffc60cef06b975', 'container_id': '92263ee63cef27c5db79608cb06cf27285ecd4ccd0a8605a76c05d7ff231e608', 'container': 'dockerctl-run-2c61d362', 'network': 'bob-harness-network'}
+RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 313}
+RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 293}
 RESULT 06d: PASS -- logs=200 alive=True; exec cat /etc/hostname ok=True; cancel=200 cancelled; captured stdout='alive'
-HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-a7033a84 was removed
+HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-a90cf5b4 was removed
 HOST RESULT 06: PASS -- container was started (events: create start die destroy )
-RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '85d2f37591ff4db3bd09513970645920'}
-HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T15:42:05.679565627Z -> 2026-12-15T15:42:38.388883254Z (same container id: yes)
+RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': 'b507555bc76540da81badb3f61a8301f'}
+HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T16:09:59.584673719Z -> 2026-12-15T16:10:31.987656804Z (same container id: yes)
 RESULT 07b: PASS -- compose job state=exited exit=0
 RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(agent token)=403 approval_not_allowed; token after attempt=403
 RESULT 08b: PASS -- compose down (no approval) -> 403 confirm_required
@@ -19,3 +19,21 @@ RESULT 09: PASS -- unlisted=403 scope_denied/allowlist; off-network=403 scope_de
 RESULT 10: PASS -- health=403 source_network_denied; version(valid token)=403 source_network_denied; exec=403 source_network_denied
 RESULT 11a: PASS -- compose up (privileged model) -> 403 scope_denied fields={'key': 'privileged', 'service': 'harness'}
 RESULT 11b: PASS -- compose up (unapproved model digest) -> 403 confirm_required
+RESULT 12a: PASS -- create=201 dockerctl-sbx-e2e; list owned=[True]; stop=202 job=('exited', 0)
+HOST RESULT 12-stop: PASS -- dockerctl-sbx-e2e state=exited
+RESULT 12b: PASS -- delete sbx=200 removed=True; inspect target=200 state=running; delete target=403 confirm_required intent=True (not approved)
+HOST RESULT 12-delete: PASS -- dockerctl-sbx-e2e is gone
+HOST RESULT 12-gated: PASS -- dctl-e2e-target still running (gated DELETE never approved)
+RESULT 13: PASS -- restart=202 {'job_id': '25dc4cacdc534dbeaffc67bbe788f1d3', 'container': 'dctl-e2e-target', 'action': 'restart'} job=('exited', 0)
+HOST RESULT 13: PASS -- StartedAt changed 2026-12-15T16:09:59.294137511Z -> 2026-12-15T16:10:49.190251048Z
+RESULT 14a: PASS -- self/restart=202 {'job_id': 'af2b87a1fb0b460889b8240fe5f67023', 'container': 'dctl-e2e-harness', 'restarting': True}
+HOST RESULT 14: PASS -- harness StartedAt changed 2026-12-15T16:10:31.987656804Z -> 2026-12-15T16:10:50.914983215Z
+RESULT 14b: PASS -- health=200; self-restart job=('exited', 0)
+RESULT 15a: PASS -- self/update(no token)=403 confirm_required intent=True
+RESULT 15b: PASS -- token=201; self/update(with token)=202 image=dctl-e2e-harness:v2
+HOST RESULT 15: PASS -- harness runs dctl-e2e-harness:v2 (4d4ba9a70462 == v2), health=healthy, last-good.jsonl has update-done
+RESULT 15c: PASS -- health=200; job=('exited', 0); stream has 'update-done'=True; terminal={'exit_code': 0, 'duration_ms': 6704}
+RESULT 16a: PASS -- self/update(no token)=403 confirm_required intent=True
+RESULT 16b: PASS -- token=201; self/update(with token)=202 image=dctl-e2e-harness:bad
+HOST RESULT 16: PASS -- rollback event recorded; harness runs dctl-e2e-harness:last-good (4d4ba9a70462 == v2), health=healthy
+RESULT 16c: PASS -- health=200; job=('exited', 1); stream has 'rollback'=True; terminal={'exit_code': 1, 'duration_ms': 13378}

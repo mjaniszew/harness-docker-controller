@@ -1,0 +1,43 @@
+# HOST: harness StartedAt BEFORE = 2026-12-15T16:10:31.987656804Z
+# scenario 14a run from container dctl-e2e-harness at 2026-12-15T16:10:49Z
+
+========================================================================
+== 14a POST /v1/self/restart (the daemon restarts THIS container ~1 s later)
+== at 2026-12-15T16:10:49Z
+========================================================================
+> POST https://172.21.0.1:18443/v1/self/restart
+>   Authorization: Bearer 81f01b...(redacted, len=64)
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "af2b87a1fb0b460889b8240fe5f67023",
+<   "container": "dctl-e2e-harness",
+<   "restarting": true
+< }
+
+RESULT 14a: PASS -- self/restart=202 {'job_id': 'af2b87a1fb0b460889b8240fe5f67023', 'container': 'dctl-e2e-harness', 'restarting': True}
+# HOST: harness StartedAt AFTER  = 2026-12-15T16:10:50.914983215Z running=true
+HOST RESULT 14: PASS -- harness StartedAt changed 2026-12-15T16:10:31.987656804Z -> 2026-12-15T16:10:50.914983215Z
+# scenario 14b run from container dctl-e2e-harness at 2026-12-15T16:10:52Z
+
+========================================================================
+== 14b after self-restart (driver re-run in the restarted harness): /health + restart job
+== at 2026-12-15T16:10:52Z
+========================================================================
+-- /health polled 1 time(s), last status 200
+-- final poll of job af2b87a1fb0b460889b8240fe5f67023:
+> GET https://172.21.0.1:18443/v1/exec/af2b87a1fb0b460889b8240fe5f67023
+>   Authorization: Bearer 81f01b...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "af2b87a1fb0b460889b8240fe5f67023",
+<   "kind": "self-restart",
+<   "state": "exited",
+<   "exit_code": 0,
+<   "created_at": "2026-12-15T16:10:49.744255+00:00",
+<   "duration_ms": 229,
+<   "bytes_out": 65,
+<   "bytes_err": 0,
+<   "buffers_lost": false
+< }
+
+RESULT 14b: PASS -- health=200; self-restart job=('exited', 0)

@@ -447,6 +447,165 @@ def s10_outside():
         s1, code(b1), s2, code(b2), s3, code(b3)))
 
 
+# ---------------------------------------------------------------- task 03
+
+def _code(b):
+    return (b.get("error") or {}).get("code") if isinstance(b, dict) else None
+
+
+def _intent(b):
+    return ((b.get("error") or {}).get("fields") or {}).get("intent_id") if isinstance(b, dict) else None
+
+
+def s12_sandbox():
+    header("12 sandbox lifecycle: POST /v1/containers -> list -> stop -> DELETE; DELETE on a mapped container is gated")
+    body = {"image": SLEEPER_IMAGE, "argv": ["echo", "x"], "name_suffix": "e2e"}
+    s1, b1 = req("POST", "/v1/containers", body)
+    name = b1.get("container") if isinstance(b1, dict) else None
+    created = s1 == 201 and name == "dockerctl-sbx-e2e" and bool((b1 or {}).get("container_id"))
+    if name:
+        save("sbx_container", name)
+    s2, b2 = req("GET", "/v1/containers")
+    rows = (b2.get("containers") or []) if isinstance(b2, dict) else []
+    listed = [r for r in rows if r.get("name") == "dockerctl-sbx-e2e"]
+    listed_ok = s2 == 200 and len(listed) == 1 and listed[0].get("owned") is True
+    s3, b3 = req("POST", "/v1/containers/dockerctl-sbx-e2e/stop")
+    stop_ok = False
+    stop_state = None
+    if s3 == 202 and isinstance(b3, dict):
+        save("sbx_stop_job", b3.get("job_id"))
+        ps, pb = poll_job(b3["job_id"], deadline_s=40)
+        stop_state = (pb.get("state"), pb.get("exit_code")) if isinstance(pb, dict) else pb
+        stop_ok = isinstance(pb, dict) and pb.get("state") == "exited" and pb.get("exit_code") == 0
+    verdict("12a", created and listed_ok and stop_ok,
+            "create=%s %s; list owned=%s; stop=%s job=%s" % (
+                s1, name, [r.get("owned") for r in listed], s3, stop_state))
+
+
+def s12b_sandbox_delete():
+    header("12b DELETE owned sandbox (direct) + GET/DELETE of the mapped target (DELETE gated, never approved)")
+    s1, b1 = req("DELETE", "/v1/containers/dockerctl-sbx-e2e")
+    removed = s1 == 200 and isinstance(b1, dict) and b1.get("removed") is True
+    s2, b2 = req("GET", "/v1/containers/%s" % TARGET)
+    insp_ok = s2 == 200 and isinstance(b2, dict) and b2.get("name") == TARGET and b2.get("owned") is False
+    s3, b3 = req("DELETE", "/v1/containers/%s" % TARGET)
+    gated = s3 == 403 and _code(b3) == "confirm_required" and bool(_intent(b3))
+    verdict("12b", removed and insp_ok and gated,
+            "delete sbx=%s removed=%s; inspect target=%s state=%s; delete target=%s %s intent=%s (not approved)" % (
+                s1, (b1 or {}).get("removed") if isinstance(b1, dict) else b1, s2,
+                (b2 or {}).get("state") if isinstance(b2, dict) else b2, s3, _code(b3), bool(_intent(b3))))
+
+
+def s13_restart_target():
+    header("13 POST /v1/containers/%s/restart" % TARGET)
+    s, b = req("POST", "/v1/containers/%s/restart" % TARGET)
+    ok = s == 202 and isinstance(b, dict) and b.get("action") == "restart"
+    st = None
+    if ok:
+        ps, pb = poll_job(b["job_id"], deadline_s=40)
+        st = (pb.get("state"), pb.get("exit_code")) if isinstance(pb, dict) else pb
+        ok = st == ("exited", 0)
+    verdict("13", ok, "restart=%s %s job=%s" % (s, b, st))
+
+
+def s14a_self_restart():
+    header("14a POST /v1/self/restart (the daemon restarts THIS container ~1 s later)")
+    s, b = req("POST", "/v1/self/restart")
+    if s == 202 and isinstance(b, dict):
+        save("self_restart_job", b.get("job_id"))
+    verdict("14a", s == 202 and isinstance(b, dict) and b.get("restarting") is True
+            and b.get("container") == "dctl-e2e-harness",
+            "self/restart=%s %s" % (s, b))
+
+
+def _wait_health(deadline_s=60):
+    end = time.monotonic() + deadline_s
+    tries = 0
+    s = None
+    while time.monotonic() < end:
+        tries += 1
+        s, _ = req("GET", "/health", tok=None, quiet=True, timeout=3)
+        if s == 200:
+            break
+        time.sleep(1)
+    out("-- /health polled %d time(s), last status %s" % (tries, s))
+    return s
+
+
+def s14b_after_self_restart():
+    header("14b after self-restart (driver re-run in the restarted harness): /health + restart job")
+    hs = _wait_health()
+    jid = load("self_restart_job")
+    ps, pb = poll_job(jid, deadline_s=30)
+    st = (pb.get("state"), pb.get("exit_code")) if isinstance(pb, dict) else pb
+    verdict("14b", hs == 200 and st == ("exited", 0), "health=%s; self-restart job=%s" % (hs, st))
+
+
+def _self_update_request(label, image):
+    header("%s POST /v1/self/update image=%s -> confirm_required" % (label, image))
+    s, b = req("POST", "/v1/self/update", {"image": image})
+    intent = _intent(b)
+    if intent:
+        save("self_update_intent", intent)
+    verdict(label, s == 403 and _code(b) == "confirm_required" and bool(intent),
+            "self/update(no token)=%s %s intent=%s" % (s, _code(b), bool(intent)))
+
+
+def _self_update_redeem(label, image):
+    header("%s after HOST approval: redeem token -> POST /v1/self/update with token" % label)
+    intent = load("self_update_intent")
+    s1, b1 = req("POST", "/v1/confirm", {"intent_id": intent}, quiet=True)
+    tok = b1.get("confirmation_token") if isinstance(b1, dict) else None
+    out("> POST %s/v1/confirm {\"intent_id\": %r}" % (BASE, intent))
+    out("< %s confirmation_token=%s" % (s1, redact(tok) if tok else b1))
+    out("> POST %s/v1/self/update" % BASE)
+    out(">   body: %s" % json.dumps({"image": image, "confirmation_token": redact(tok) if tok else None}))
+    s2, b2 = req("POST", "/v1/self/update", {"image": image, "confirmation_token": tok}, quiet=True)
+    if s2 == 202 and isinstance(b2, dict):
+        save("self_update_job", b2.get("job_id"))
+    out("< %s %s" % (s2, json.dumps(b2) if isinstance(b2, dict) else b2))
+    # the daemon recreates THIS container right now: report immediately
+    verdict(label, s1 == 201 and bool(tok) and s2 == 202,
+            "token=%s; self/update(with token)=%s image=%s" % (
+                s1, s2, b2.get("image") if isinstance(b2, dict) else b2))
+
+
+def _self_update_job(label, want_exit, marker):
+    header("%s self-update job, polled from the recreated harness" % label)
+    hs = _wait_health()
+    jid = load("self_update_job")
+    ps, pb = poll_job(jid, deadline_s=120)
+    ss, data, last = _stream_text(jid)
+    st = (pb.get("state"), pb.get("exit_code")) if isinstance(pb, dict) else pb
+    verdict(label, hs == 200 and st == ("exited", want_exit) and marker in data["stdout"],
+            "health=%s; job=%s; stream has %r=%s; terminal=%s" % (
+                hs, st, marker, marker in data["stdout"], last))
+
+
+def s15a():
+    _self_update_request("15a", "dctl-e2e-harness:v2")
+
+
+def s15b():
+    _self_update_redeem("15b", "dctl-e2e-harness:v2")
+
+
+def s15c():
+    _self_update_job("15c", 0, "update-done")
+
+
+def s16a():
+    _self_update_request("16a", "dctl-e2e-harness:bad")
+
+
+def s16b():
+    _self_update_redeem("16b", "dctl-e2e-harness:bad")
+
+
+def s16c():
+    _self_update_job("16c", 1, "rollback")
+
+
 def wait_ready():
     end = time.monotonic() + 60
     while time.monotonic() < end:
@@ -479,6 +638,17 @@ SCENARIOS = {
     "10": s10_outside,
     "11a": s11a_compose_hostile_model,
     "11b": s11b_compose_up_needs_approval,
+    "12a": s12_sandbox,
+    "12b": s12b_sandbox_delete,
+    "13": s13_restart_target,
+    "14a": s14a_self_restart,
+    "14b": s14b_after_self_restart,
+    "15a": s15a,
+    "15b": s15b,
+    "15c": s15c,
+    "16a": s16a,
+    "16b": s16b,
+    "16c": s16c,
 }
 
 if __name__ == "__main__":

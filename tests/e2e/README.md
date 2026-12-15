@@ -7,7 +7,7 @@ hooks and shells out to the real `docker` CLI over the mounted engine socket.
 
 ## Run
 
-    bash tests/e2e/run_e2e.sh          # ~40 s; optional: E2E_PORT=18443
+    bash tests/e2e/run_e2e.sh          # ~90 s; optional: E2E_PORT=18443
 
 Results go to `docs/review/e2e/`. The script clears that directory's `*.log`
 files at the start of each run.
@@ -15,7 +15,7 @@ files at the start of each run.
 | file | content |
 |---|---|
 | `00-setup.log`, `00-config.ini.log`, `00-compose.yaml.log` | environment, gateway IPs, container IPs, the rendered ini (token redacted), the harness compose file |
-| `01..10-*.log` | one log per scenario: every request (method, URL, redacted auth header, body), status, response body, `RESULT` line, plus host-side evidence where relevant |
+| `01..16-*.log` | one log per scenario: every request (method, URL, redacted auth header, body), status, response body, `RESULT` line, plus host-side evidence where relevant |
 | `90-summary.log` | all `RESULT` / `HOST RESULT` / `OBSERVATION` lines |
 | `98-daemon-stdout.log`, `98-daemon-audit.jsonl.log` | daemon NDJSON stdout and audit trail (identities are sha256 digests) |
 | `99-cleanup.log` | `docker ps -a` / `network ls` / `images` / `volume ls` filtered for e2e names after cleanup, plus a check that the temp dir is gone |
@@ -31,10 +31,11 @@ confirmation token, which is a one-time token.
 - Network access to pull official images the host does not already have:
   `python:3.13-slim`, `docker:cli`, `alpine:latest`. Any image that this run
   pulls is removed again at exit.
-- These names must not already exist on the host: containers `dctl-e2e-*`,
-  networks `bob-harness-network` and `dctl-e2e-other`, and image tag
-  `dctl-e2e-alpine:1`. The script refuses to start if any of them exist, and it
-  never touches other containers.
+- These names must not already exist on the host: containers `dctl-e2e-*`
+  and `dockerctl-sbx-e2e`, networks `bob-harness-network` and
+  `dctl-e2e-other`, and image tags `dctl-e2e-alpine:1` and
+  `dctl-e2e-harness:{v1,v2,bad,last-good}`. The script refuses to start if any
+  of them exist, and it never touches other containers.
 
 ## Topology
 
@@ -51,9 +52,17 @@ confirmation token, which is a one-time token.
   throwaway CA that has `keyUsage`, so verification passes on Python
   3.13/OpenSSL 3.5.
 - **Harness** `dctl-e2e-harness`: started from the compose project
-  `<tmp>/dctl-e2e-harness/compose.yaml` (`name: dctl-e2e-harness`). That path
-  is `[compose] pinned_project_dir`, so `/v1/compose` acts on the harness's own
-  project. The harness has the `client/` files, the token and `ca.crt` under
+  `<tmp>/dctl-e2e-harness/compose.yaml` (`name: dctl-e2e-harness`, service key
+  `harness`). That path is `[compose] pinned_project_dir`, so `/v1/compose`
+  acts on the harness's own project, and `[compose] agent_service = harness`
+  makes it the `/v1/self/update` target. Its image is `dctl-e2e-harness:v1`,
+  and it has a healthcheck that fails when the file `/BAD` exists.
+- **Harness images** (task 03): made with `docker commit` and no build, so no
+  build cache is left. `v1` and `v2` are both committed from a never-started
+  `python:3.13-slim` container and differ only by a `LABEL`, so they have
+  distinct image ids. `bad` is committed from a container that ran
+  `touch /BAD`, so it is always unhealthy. The daemon itself creates
+  `dctl-e2e-harness:last-good` during scenarios 15 and 16. The harness has the `client/` files, the token and `ca.crt` under
   `/run/secrets/dockerctl`, and `scenarios.py`.
 - **Target** `dctl-e2e-target`: an alpine container on `bob-harness-network`
   that prints `tick N` every second.
@@ -79,9 +88,15 @@ confirmation token, which is a one-time token.
 | 11a | the host adds `privileged: true` to the pinned compose file; the harness calls `/v1/compose up` | 403 `scope_denied`, `fields.key=privileged` (task 07) |
 | 11b | file restored; `/v1/compose up` of a model whose digest was never approved | 403 `confirm_required` (task 07 digest gate) |
 | 10 | requests from the outsider, which is on another bridge | 403 `source_network_denied`, before auth |
+| 12 | `POST /v1/containers` with `dctl-e2e-alpine:sleeper`, `name_suffix=e2e`; `GET /v1/containers`; `POST .../stop`; `DELETE` of the sandbox; `GET` and `DELETE` of `dctl-e2e-target` | 201 `dockerctl-sbx-e2e`, listed `owned:true`, stop job exits 0 (the host sees `exited`), 200 `removed` (the host sees it gone), 200, 403 `confirm_required` (never approved, so the target keeps running) |
+| 13 | `POST /v1/containers/dctl-e2e-target/restart` | 202, the job exits 0, and the host sees the target's `StartedAt` change |
+| 14 | `POST /v1/self/restart` from the harness. The host waits for the harness to come back, then the driver runs again inside it and polls `/health` and the job | 202 `restarting:true`, harness `StartedAt` changes, 200, job exits 0 |
+| 15 | `POST /v1/self/update {image: dctl-e2e-harness:v2}`, then host approval with `confirm_helper.py approve`, then the token, then the update. The host waits for the `inflight:false` line in `last-good.jsonl` | 403 `confirm_required`, 201, 202. The harness runs `:v2` (same image id) and is healthy, `last-good.jsonl` has `update-done`, and the job exits 0 with `update-done` in its stream |
+| 16 | rollback drill: the same flow with `dctl-e2e-harness:bad` | the new container goes unhealthy, then rollback. `last-good.jsonl` gets a `rollback` event, the harness runs `:last-good` (image id == `:v2`) and is healthy, and the job exits 1 with `rollback` in its stream |
 
 dockerctl behaviour that departs from the expected result is recorded as a
-`BUG-CONFIRMED` result. The test does not "fix" it. Scenario 08c runs last
+`BUG-CONFIRMED` result. The test does not "fix" it. The run order is 01-10,
+11a/11b, 12-16, then 08c. Scenario 08c runs last
 because it really does take down the harness's compose project. That project
 is only the e2e harness: its project name is `dctl-e2e-harness`, not
 `bob-the-agent`.
@@ -92,10 +107,12 @@ An `EXIT` trap runs on success, on failure, and on Ctrl-C. It:
 
 - stops the background `docker events`
 - runs `compose down` for the e2e project
-- removes the daemon, harness, target and outsider containers, plus any
+- removes the daemon, harness, target and outsider containers, the
+  `dockerctl-sbx-e2e` sandbox and the `dctl-e2e-badsrc` helper, plus any
   container still attached to the two test networks (`/v1/run` leftovers)
 - removes both networks
-- removes the `dctl-e2e-alpine:1` tag and any image this run pulled
+- removes the `dctl-e2e-alpine:{1,exit3,sleeper}` tags, the
+  `dctl-e2e-harness:{v1,v2,bad,last-good}` tags, and any image this run pulled
 - deletes the temp dir
 
 It then writes `99-cleanup.log` as proof.
@@ -106,7 +123,9 @@ It then writes `99-cleanup.log` as proof.
   that `install.sh` sets up. Its config, certs, state and token live in a temp
   dir instead of `/etc/dockerctl` and `/var/lib/dockerctl`.
 - The test sets an explicit `[argv_rules]` (`uname`, `echo`, `cat`, `ls`
-  prefixes) and `[images] allow = dctl-e2e-alpine`. Its limits are lower than
+  prefixes) and `[images] allow = dctl-e2e-alpine, dctl-e2e-harness, python`.
+  `[containers]` also maps `harness = ^dctl-e2e-harness$`, and `[compose]`
+  sets `agent_service = harness` and `health_timeout_s = 60`. Its limits are lower than
   production (`follow_timeout_s=3`, `compose_ops_per_min=10`).
 - No `allow_loopback` fallback was needed. The host-networked daemon bound the
   bridge gateway IP on Docker Desktop.

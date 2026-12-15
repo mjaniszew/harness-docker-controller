@@ -26,6 +26,13 @@ RUN_TAG="dctl-e2e-alpine:1"
 PY_IMG="python:3.13-slim"
 CLI_IMG="docker:cli"
 ALPINE_IMG="alpine:latest"
+# task 03: local harness images (docker commit, no build cache)
+HV1="dctl-e2e-harness:v1"
+HV2="dctl-e2e-harness:v2"
+HBAD="dctl-e2e-harness:bad"
+HLAST="dctl-e2e-harness:last-good"   # created by the daemon's SelfUpdateDriver
+BAD_SRC="dctl-e2e-badsrc"
+SBX="dockerctl-sbx-e2e"
 PULLED=""          # space-separated images pulled by THIS run (removed at exit)
 TAGGED=""          # tags created by THIS run
 TMP=""
@@ -51,7 +58,7 @@ cleanup() {
     docker compose --project-directory "${TMP}/${PROJECT}" -f "${TMP}/${PROJECT}/compose.yaml" \
       down --timeout 1 >/dev/null 2>&1
   fi
-  docker rm -f "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${CLI_SRC}" >/dev/null 2>&1
+  docker rm -f "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${CLI_SRC}" "${BAD_SRC}" "${SBX}" >/dev/null 2>&1
   # /v1/run leftovers: anything still attached to the throwaway networks
   for n in "${NET}" "${OTHER_NET}"; do
     ids="$(docker ps -aq --filter "network=${n}" 2>/dev/null)"
@@ -66,8 +73,8 @@ cleanup() {
     echo "# images pulled by this run (removed): ${PULLED:-<none>}"
     echo "# tags created by this run (removed): ${TAGGED:-<none>}"
     echo
-    echo "\$ docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run-"
-    docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run- 2>&1
+    echo "\$ docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run- --filter name=dockerctl-sbx-"
+    docker ps -a --filter name=dctl-e2e --filter name=dockerctl-run- --filter name=dockerctl-sbx- 2>&1
     echo
     echo "\$ docker network ls --filter name=bob-harness-network --filter name=dctl-e2e"
     docker network ls --filter name=bob-harness-network --filter name=dctl-e2e 2>&1
@@ -90,7 +97,7 @@ trap 'exit 130' INT TERM
 # ------------------------------------------------------------------ preflight
 log "repo=${REPO}"
 log "docker server $(docker version --format '{{.Server.Version}}') / $(docker info --format '{{.OperatingSystem}}')"
-for n in "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}"; do
+for n in "${DAEMON}" "${HARNESS}" "${TARGET}" "${OUTSIDER}" "${BAD_SRC}" "${SBX}"; do
   if docker ps -a --format '{{.Names}}' | grep -qx "${n}"; then
     log "FATAL: container ${n} already exists; refusing to touch it"; exit 1
   fi
@@ -128,6 +135,27 @@ mk_variant() { # mk_variant <tag> <entrypoint-json>
 }
 mk_variant "${EXIT3_TAG}" '["sh","-c","echo err-marker >&2; exit 3"]'
 mk_variant "${SLEEPER_TAG}" '["sh","-c","echo alive; sleep 30"]'
+
+# task 03: harness images for self-update (15) and the rollback drill (16).
+# v1/v2: same filesystem as python:3.13-slim, distinct image ids (LABEL);
+# bad: contains /BAD, so the compose healthcheck reports unhealthy.
+for t in "${HV1}" "${HV2}" "${HBAD}" "${HLAST}"; do
+  if docker image inspect "${t}" >/dev/null 2>&1; then
+    log "FATAL: ${t} already exists"; exit 1
+  fi
+done
+TAGGED="${TAGGED} ${HV1} ${HV2} ${HBAD} ${HLAST}"
+tmpc="$(docker create "${PY_IMG}" true)"
+docker commit --change 'LABEL dctl.e2e.variant=v1' "${tmpc}" "${HV1}" >/dev/null
+docker commit --change 'LABEL dctl.e2e.variant=v2' "${tmpc}" "${HV2}" >/dev/null
+docker rm -f "${tmpc}" >/dev/null
+docker run --name "${BAD_SRC}" "${PY_IMG}" touch /BAD >/dev/null
+docker commit --change 'LABEL dctl.e2e.variant=bad' "${BAD_SRC}" "${HBAD}" >/dev/null
+docker rm -f "${BAD_SRC}" >/dev/null
+V1_ID="$(docker image inspect -f '{{.Id}}' "${HV1}")"
+V2_ID="$(docker image inspect -f '{{.Id}}' "${HV2}")"
+BAD_ID="$(docker image inspect -f '{{.Id}}' "${HBAD}")"
+log "harness images: v1=${V1_ID:7:12} v2=${V2_ID:7:12} bad=${BAD_ID:7:12}"
 
 TMP="$(mktemp -d /tmp/dctl-e2e.XXXXXX)"
 TMP="$(cd "${TMP}" && pwd -P)"
@@ -200,16 +228,21 @@ run_ttl_cap_s = 120
 
 [containers]
 target = ^dctl-e2e-(target|outsider)$
+harness = ^dctl-e2e-harness$
 
 [compose]
 pinned_project_dir = ${TMP}/${PROJECT}
 compose_files = compose.yaml
 ; task 07: the harness bind-mounts its client/secrets/shared dirs from TMP
 bind_allow = ${TMP}
+; task 03: /v1/self/update recreates this compose service (key, not container_name)
+agent_service = harness
+health_timeout_s = 60
 
 [images]
 ; task 07: compose service images are checked too (harness = python:3.13-slim)
 allow = dctl-e2e-alpine
+        dctl-e2e-harness
         python
 
 [argv_rules]
@@ -228,7 +261,7 @@ cat > "${TMP}/${PROJECT}/compose.yaml" <<EOF
 name: ${PROJECT}
 services:
   harness:
-    image: ${PY_IMG}
+    image: ${HV1}
     container_name: ${HARNESS}
     init: true
     command: ["python", "-c", "import time; time.sleep(10**9)"]
@@ -244,6 +277,12 @@ services:
       - ${TMP}/harness/scenarios.py:/opt/e2e/scenarios.py:ro
       - ${TMP}/secrets:/run/secrets/dockerctl:ro
       - ${TMP}/shared:/e2e-shared
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys; sys.exit(1 if os.path.exists('/BAD') else 0)"]
+      interval: 2s
+      timeout: 2s
+      retries: 1
+      start_period: 2s
     networks:
       - ${NET}
 networks:
@@ -422,6 +461,168 @@ sc 11-compose-model 11a
 cp "${CFILE}.orig" "${CFILE}" && rm -f "${CFILE}.orig"
 echo "# HOST: compose.yaml restored" >> "${F11}"
 sc 11-compose-model 11b
+
+# ---- 12 sandbox lifecycle (task 03)
+F12="${LOG_DIR}/12-sandbox.log"
+sc 12-sandbox 12a
+{
+  echo
+  echo "# HOST EVIDENCE after the stop job"
+  echo "\$ docker ps -a --filter name=${SBX}"
+  docker ps -a --filter "name=${SBX}" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Label "dockerctl.owner"}}'
+  SBX_STATE="$(docker inspect -f '{{.State.Status}}' "${SBX}" 2>/dev/null || echo absent)"
+  if [ "${SBX_STATE}" = "exited" ]; then
+    echo "HOST RESULT 12-stop: PASS -- ${SBX} state=${SBX_STATE}"
+  else
+    echo "HOST RESULT 12-stop: FAIL -- ${SBX} state=${SBX_STATE}"
+  fi
+} >> "${F12}" 2>&1
+sc 12-sandbox 12b
+{
+  echo
+  echo "# HOST EVIDENCE after DELETE"
+  echo "\$ docker ps -a --filter name=${SBX}"
+  docker ps -a --filter "name=${SBX}" --format 'table {{.Names}}\t{{.Status}}'
+  if docker ps -a --format '{{.Names}}' | grep -qx "${SBX}"; then
+    echo "HOST RESULT 12-delete: FAIL -- ${SBX} still exists"
+  else
+    echo "HOST RESULT 12-delete: PASS -- ${SBX} is gone"
+  fi
+  if docker ps --format '{{.Names}}' | grep -qx "${TARGET}"; then
+    echo "HOST RESULT 12-gated: PASS -- ${TARGET} still running (gated DELETE never approved)"
+  else
+    echo "HOST RESULT 12-gated: FAIL -- ${TARGET} is not running"
+  fi
+} >> "${F12}" 2>&1
+
+# ---- 13 restart of a mapped sibling (task 03)
+F13="${LOG_DIR}/13-container-restart.log"
+T_BEFORE="$(docker inspect -f '{{.State.StartedAt}}' "${TARGET}")"
+echo "# HOST: ${TARGET} StartedAt BEFORE = ${T_BEFORE}" >> "${F13}"
+sc 13-container-restart 13
+T_AFTER="$(docker inspect -f '{{.State.StartedAt}}' "${TARGET}" 2>/dev/null || echo gone)"
+T_RUN="$(docker inspect -f '{{.State.Running}}' "${TARGET}" 2>/dev/null || echo false)"
+{
+  echo "# HOST: ${TARGET} StartedAt AFTER  = ${T_AFTER} running=${T_RUN}"
+  if [ "${T_AFTER}" != "${T_BEFORE}" ] && [ "${T_RUN}" = "true" ]; then
+    echo "HOST RESULT 13: PASS -- StartedAt changed ${T_BEFORE} -> ${T_AFTER}"
+  else
+    echo "HOST RESULT 13: FAIL -- StartedAt ${T_BEFORE} -> ${T_AFTER} running=${T_RUN}"
+  fi
+} >> "${F13}"
+
+# ---- 14 self restart (task 03): the daemon restarts the CALLER
+F14="${LOG_DIR}/14-self-restart.log"
+H_BEFORE="$(docker inspect -f '{{.State.StartedAt}}' "${HARNESS}")"
+echo "# HOST: harness StartedAt BEFORE = ${H_BEFORE}" >> "${F14}"
+sc 14-self-restart 14a
+H_AFTER="${H_BEFORE}"; H_RUN=false
+for _ in $(seq 1 60); do
+  H_AFTER="$(docker inspect -f '{{.State.StartedAt}}' "${HARNESS}" 2>/dev/null || echo gone)"
+  H_RUN="$(docker inspect -f '{{.State.Running}}' "${HARNESS}" 2>/dev/null || echo false)"
+  if [ "${H_AFTER}" != "${H_BEFORE}" ] && [ "${H_RUN}" = "true" ]; then break; fi
+  sleep 1
+done
+{
+  echo "# HOST: harness StartedAt AFTER  = ${H_AFTER} running=${H_RUN}"
+  if [ "${H_AFTER}" != "${H_BEFORE}" ] && [ "${H_RUN}" = "true" ]; then
+    echo "HOST RESULT 14: PASS -- harness StartedAt changed ${H_BEFORE} -> ${H_AFTER}"
+  else
+    echo "HOST RESULT 14: FAIL -- harness StartedAt ${H_BEFORE} -> ${H_AFTER} running=${H_RUN}"
+  fi
+} >> "${F14}"
+sc 14-self-restart 14b
+
+# ---- 15/16 self-update with host approval + rollback drill (task 03)
+LASTGOOD="${TMP}/state/last-good.jsonl"
+host_approve() { # host_approve <log-file>
+  local intent
+  intent="$(cat "${TMP}/shared/self_update_intent" 2>/dev/null || true)"
+  {
+    echo
+    echo "# HOST: operator approves the self-update intent via dockerctl-confirm"
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${intent} --state-dir ${TMP}/state"
+    local arc=0
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${intent}" --state-dir "${TMP}/state" 2>&1 || arc=$?
+    echo "# exit=${arc}"
+  } >> "$1"
+}
+inflight_done() { grep -c '"inflight": *false' "${LASTGOOD}" 2>/dev/null || true; }
+wait_update_done() { # wait_update_done <done-count-before>
+  local n
+  for _ in $(seq 1 150); do
+    n="$(inflight_done)"; n="${n:-0}"
+    if [ "${n}" -gt "$1" ]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+wait_healthy() {
+  local h=""
+  for _ in $(seq 1 30); do
+    h="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${HARNESS}" 2>/dev/null || echo gone)"
+    [ "${h}" = "healthy" ] && break
+    sleep 1
+  done
+  echo "${h}"
+}
+harness_state() {
+  docker inspect -f 'config.image={{.Config.Image}} image.id={{.Image}} started={{.State.StartedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${HARNESS}" 2>&1
+}
+
+F15="${LOG_DIR}/15-self-update.log"
+echo "# HOST: before: $(harness_state); v2 id=${V2_ID}" >> "${F15}"
+sc 15-self-update 15a
+host_approve "${F15}"
+D0="$(inflight_done)"; D0="${D0:-0}"
+sc 15-self-update 15b
+if wait_update_done "${D0}"; then W15=done; else W15=timeout; fi
+H15="$(wait_healthy)"
+IMG15="$(docker inspect -f '{{.Config.Image}}' "${HARNESS}" 2>/dev/null || echo gone)"
+ID15="$(docker inspect -f '{{.Image}}' "${HARNESS}" 2>/dev/null || echo gone)"
+{
+  echo "# HOST: self-update job wait: ${W15}"
+  echo "# HOST: after: $(harness_state)"
+  echo "\$ cat ${LASTGOOD}"
+  cat "${LASTGOOD}" 2>&1
+  if [ "${W15}" = "done" ] && [ "${IMG15}" = "${HV2}" ] && [ "${ID15}" = "${V2_ID}" ] \
+     && [ "${H15}" = "healthy" ] && grep -q '"event": *"update-done"' "${LASTGOOD}"; then
+    echo "HOST RESULT 15: PASS -- harness runs ${IMG15} (${ID15:7:12} == v2), health=${H15}, last-good.jsonl has update-done"
+  else
+    echo "HOST RESULT 15: FAIL -- wait=${W15} image=${IMG15} id=${ID15:7:12} (v2=${V2_ID:7:12}) health=${H15}"
+  fi
+} >> "${F15}" 2>&1
+sc 15-self-update 15c
+
+F16="${LOG_DIR}/16-self-update-rollback.log"
+echo "# HOST: before: $(harness_state); bad id=${BAD_ID}" >> "${F16}"
+sc 16-self-update-rollback 16a
+host_approve "${F16}"
+D0="$(inflight_done)"; D0="${D0:-0}"
+RB0="$(grep -c '"event": *"rollback"' "${LASTGOOD}" 2>/dev/null || true)"; RB0="${RB0:-0}"
+sc 16-self-update-rollback 16b
+if wait_update_done "${D0}"; then W16=done; else W16=timeout; fi
+H16="$(wait_healthy)"
+IMG16="$(docker inspect -f '{{.Config.Image}}' "${HARNESS}" 2>/dev/null || echo gone)"
+ID16="$(docker inspect -f '{{.Image}}' "${HARNESS}" 2>/dev/null || echo gone)"
+LG_ID="$(docker image inspect -f '{{.Id}}' "${HLAST}" 2>/dev/null || echo absent)"
+RB1="$(grep -c '"event": *"rollback"' "${LASTGOOD}" 2>/dev/null || true)"; RB1="${RB1:-0}"
+{
+  echo "# HOST: self-update job wait: ${W16}"
+  echo "# HOST: after: $(harness_state)"
+  echo "# HOST: ${HLAST} id=${LG_ID}  (v2 id=${V2_ID})"
+  echo "\$ cat ${LASTGOOD}"
+  cat "${LASTGOOD}" 2>&1
+  if [ "${W16}" = "done" ] && [ "${RB1}" -gt "${RB0}" ] && [ "${IMG16}" = "${HLAST}" ] \
+     && [ "${ID16}" = "${V2_ID}" ] && [ "${LG_ID}" = "${V2_ID}" ] && [ "${H16}" = "healthy" ]; then
+    echo "HOST RESULT 16: PASS -- rollback event recorded; harness runs ${IMG16} (${ID16:7:12} == v2), health=${H16}"
+  else
+    echo "HOST RESULT 16: FAIL -- wait=${W16} rollback events ${RB0}->${RB1} image=${IMG16} id=${ID16:7:12} last-good=${LG_ID:7:12} v2=${V2_ID:7:12} health=${H16}"
+  fi
+} >> "${F16}" 2>&1
+sc 16-self-update-rollback 16c
 
 # ---- 08c LAST: HOST-side approval (dockerctl-confirm inside the daemon container,
 #      task 01: the only approval path), then the agent redeems + runs compose down
