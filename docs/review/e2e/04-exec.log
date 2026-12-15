@@ -1,62 +1,62 @@
-# scenario 04 run from container dctl-e2e-harness at 2026-12-15T10:48:08Z
+# scenario 04 run from container dctl-e2e-harness at 2026-12-15T12:14:01Z
 
 ========================================================================
 == 04 exec into sibling dctl-e2e-target: uname -a, echo hi (+ poll + stream)
-== at 2026-12-15T10:48:08Z
+== at 2026-12-15T12:14:01Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/exec
->   Authorization: Bearer a95d4e...(redacted, len=64)
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 >   body: {"container": "dctl-e2e-target", "argv": ["uname", "-a"], "timeout_s": 20}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "9a2c9ce8d0bc4c85acdb8c5276d942ff"
+<   "job_id": "d36db42505bb49f9ac3e822e44669ba5"
 < }
--- final poll of job 9a2c9ce8d0bc4c85acdb8c5276d942ff:
-> GET https://172.21.0.1:18443/v1/exec/9a2c9ce8d0bc4c85acdb8c5276d942ff
->   Authorization: Bearer a95d4e...(redacted, len=64)
+-- final poll of job d36db42505bb49f9ac3e822e44669ba5:
+> GET https://172.21.0.1:18443/v1/exec/d36db42505bb49f9ac3e822e44669ba5
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "9a2c9ce8d0bc4c85acdb8c5276d942ff",
+<   "job_id": "d36db42505bb49f9ac3e822e44669ba5",
 <   "kind": "exec",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T10:48:08.955444+00:00",
+<   "created_at": "2026-12-15T12:14:01.675906+00:00",
 <   "duration_ms": 69,
 <   "bytes_out": 86,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/9a2c9ce8d0bc4c85acdb8c5276d942ff/stream
->   Authorization: Bearer a95d4e...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/d36db42505bb49f9ac3e822e44669ba5/stream
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
-< {"seq":1,"byte_offset":0,"stream":"stdout","data":"Linux 8bb0e46e61d8 6.12.76-linuxkit #1 SMP Fri May  1 14:35:41 UTC 2026 aarch64 Linux\n"}
+< {"seq":1,"byte_offset":0,"stream":"stdout","data":"Linux a0a1acc4334f 6.12.76-linuxkit #1 SMP Fri May  1 14:35:41 UTC 2026 aarch64 Linux\n"}
 < {"exit_code":0,"duration_ms":69}
 > POST https://172.21.0.1:18443/v1/exec
->   Authorization: Bearer a95d4e...(redacted, len=64)
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 >   body: {"container": "dctl-e2e-target", "argv": ["echo", "hi"], "timeout_s": 20}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "39aa447ff8e14fc5a6a50eec185a3a21"
+<   "job_id": "157d1c8196f34a3483bd71811ceee1a7"
 < }
--- final poll of job 39aa447ff8e14fc5a6a50eec185a3a21:
-> GET https://172.21.0.1:18443/v1/exec/39aa447ff8e14fc5a6a50eec185a3a21
->   Authorization: Bearer a95d4e...(redacted, len=64)
+-- final poll of job 157d1c8196f34a3483bd71811ceee1a7:
+> GET https://172.21.0.1:18443/v1/exec/157d1c8196f34a3483bd71811ceee1a7
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "39aa447ff8e14fc5a6a50eec185a3a21",
+<   "job_id": "157d1c8196f34a3483bd71811ceee1a7",
 <   "kind": "exec",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T10:48:09.158277+00:00",
-<   "duration_ms": 68,
+<   "created_at": "2026-12-15T12:14:01.874094+00:00",
+<   "duration_ms": 71,
 <   "bytes_out": 3,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/39aa447ff8e14fc5a6a50eec185a3a21/stream
->   Authorization: Bearer a95d4e...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/157d1c8196f34a3483bd71811ceee1a7/stream
+>   Authorization: Bearer 68ba66...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stdout","data":"hi\n"}
-< {"exit_code":0,"duration_ms":68}
+< {"exit_code":0,"duration_ms":71}
 
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True

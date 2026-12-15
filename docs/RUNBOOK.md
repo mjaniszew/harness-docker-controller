@@ -55,6 +55,11 @@ both tokens authenticate during a bounded dual-token grace window
 
 - CA cert lives in the same read-only directory and follows the same swap
   pattern if ever rotated.
+- Identity is stable across rotation (task 01, RV-24): every key found in
+  the token directory (`token`, `token.grace`) authenticates as the single
+  identity `dir:tokens`. Jobs and confirm intents created with the old token
+  stay visible to the new one. Config and keys_file keys keep per-key
+  identities (`config:<sha256>`, `file:<sha256>`).
 - The client side needs no restart: per-attempt token re-resolution means
   each request picks up the swapped file content automatically
   (client/dockerctl_client.py re-reads the token file on EVERY attempt;
@@ -192,3 +197,53 @@ Token material lives only under the read-only secrets mount; never logged,
 never echoed (client omission rule: no Authorization header when no token
 resolves; structured guidance carries no token material); audit records
 contain no tokens (P1 invariant).
+
+### M. Confirm gate approval (task 01)
+
+Dangerous operations (`compose down`, and `compose up` with an `image`) are
+gated by a host-side human approval. **Approval is possible only on the host.**
+No request arriving on a gateway listener can approve anything: the daemon
+answers `POST /v1/confirm {"approve": ...}` with `403 approval_not_allowed`
+for every caller, including valid agent tokens.
+
+Flow:
+1. The agent calls the dangerous op and gets `403 confirm_required` with
+   `error.fields.intent_id`. The intent is pending, bound to the op + payload
+   and to the calling identity, and expires after 10 min (wall clock).
+2. The operator reviews it and decides on the host:
+
+       dockerctl-confirm list [--all]            # pending intents, with op + payload
+       dockerctl-confirm approve <intent_id>
+       dockerctl-confirm reject  <intent_id>
+
+   The helper writes directly into `<state_dir>/confirm` (the IntentStore)
+   under the store's cross-process flock, and makes no network call. The state
+   dir comes from `--state-dir`, else `[server] state_dir` in `--config`
+   (default `/etc/dockerctl/dockerctl.ini`), else `/var/lib/dockerctl`.
+   With a containerized daemon:
+   `docker exec <daemon> dockerctl-confirm approve <id> --state-dir <state>`.
+   Exit codes: `0` ok, `2` refused (unknown, expired, rejected, already
+   decided), `3` skipped (another helper holds `<state>/confirm/.helper.lock`).
+3. The agent redeems the approved intent: `POST /v1/confirm {"intent_id"}`
+   returns `201 {confirmation_token, expires_in_s}`. One approval yields exactly
+   **one** token. Only the identity that created the intent can redeem it.
+4. The agent retries the op with `confirmation_token`. The token is single-use
+   (atomic consume), expires after 10 min, and is bound to op + payload + owner.
+
+Error-code vocabulary:
+
+| Code | Status | Meaning |
+|---|---|---|
+| `confirm_required` | 403 | Dangerous op without a token. `fields.intent_id` names the new pending intent |
+| `confirm_expired` | 403 | Unknown/unapproved/expired/already-issued intent, or an expired/used/mismatched token, or another identity's intent (deliberately one code: no oracle) |
+| `approval_not_allowed` | 403 | Approval attempted over the API. Use `dockerctl-confirm` on the host |
+
+Upgrade note: the store now records wall-clock times. Rows written by older
+versions (monotonic clock) are treated as expired, so re-request any intent
+that was pending during the upgrade.
+
+Deferred (task 01 decisions): there is no `[auth] admin_keys` tier, because
+no API route accepts admin actions (approval has no network surface). Per-key
+binding of a token to a source container is also deferred to the
+containerized deployment task (09), since container IPs change on every recreate.
+

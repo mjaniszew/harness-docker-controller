@@ -281,47 +281,54 @@ def s07b_after_restart():
 
 
 def s08_confirm():
-    header("08 confirm flow: compose down -> confirm_required -> self-approve with the AGENT token")
+    header("08 confirm gate: compose down -> confirm_required -> agent tries to self-approve (must be refused)")
     s1, b1 = req("POST", "/v1/compose", {"action": "down"})
     intent = None
     if isinstance(b1, dict):
         intent = (b1.get("error") or {}).get("fields", {}).get("intent_id")
     out("-- intent_id = %r" % intent)
+    if intent:
+        save("confirm_intent", intent)
     out("-- (control) request a token BEFORE approval:")
     s2, b2 = req("POST", "/v1/confirm", {"intent_id": intent})
-    out("-- self-approval using the SAME agent bearer token:")
+    out("-- self-approval attempt using the agent bearer token (task 01: must be 403):")
     s3, b3 = req("POST", "/v1/confirm", {"approve": intent})
-    out("-- token issuance for the self-approved intent:")
+    out("-- token issuance after the refused self-approval (must still be 403):")
     s4, b4 = req("POST", "/v1/confirm", {"intent_id": intent})
-    tok = b4.get("confirmation_token") if isinstance(b4, dict) else None
-    if tok:
-        save("confirm_token", tok)
-    out("")
-    out("-- NOTE: the confirmation token is NOT consumed here; it is used as the")
-    out("--       very last step of the run (08b) so nothing needed is taken down early.")
-    hole = s1 == 403 and s3 == 200 and s4 == 201 and bool(tok)
-    out("")
-    out("RESULT 08: %s -- down=%s %s; pre-approval token=%s; approve(agent token)=%s; token=%s %s" % (
-        "BUG-CONFIRMED (agent can self-approve)" if hole else "NOT-REPRODUCED",
-        s1, (b1 or {}).get("error", {}).get("code") if isinstance(b1, dict) else b1,
-        s2, s3, s4, "issued" if tok else b4))
+    code3 = (b3.get("error") or {}).get("code") if isinstance(b3, dict) else None
+    ok = s1 == 403 and bool(intent) and s2 == 403 and s3 == 403 \
+        and code3 == "approval_not_allowed" and s4 == 403
+    verdict("08", ok, "down=%s confirm_required; pre-approval token=%s; approve(agent token)=%s %s; token after attempt=%s" % (
+        s1, s2, s3, code3, s4))
 
 
-def s08b_consume():
-    header("08b consume the self-issued confirmation token: compose down (last step)")
-    tok = load("confirm_token")
-    out("-- confirmation_token = %s" % redact(tok))
+def s08b_no_host_approval():
+    header("08b compose down without host approval stays gated")
+    s, b = req("POST", "/v1/compose", {"action": "down"})
+    code = (b.get("error") or {}).get("code") if isinstance(b, dict) else None
+    verdict("08b", s == 403 and code == "confirm_required",
+            "compose down (no approval) -> %s %s" % (s, code))
+
+
+def s08c_after_host_approval():
+    header("08c after HOST-side approval (dockerctl-confirm via docker exec): redeem token -> compose down (last step)")
+    intent = load("confirm_intent")
+    s1, b1 = req("POST", "/v1/confirm", {"intent_id": intent}, quiet=True)
+    tok = b1.get("confirmation_token") if isinstance(b1, dict) else None
+    out("> POST %s/v1/confirm {\"intent_id\": %r}" % (BASE, intent))
+    out("< %s confirmation_token=%s" % (s1, redact(tok) if tok else b1))
+    s1b, b1b = req("POST", "/v1/confirm", {"intent_id": intent})
+    out("-- second token for the same approval (must be 403): %s" % s1b)
     body = {"action": "down", "confirmation_token": tok}
     out("> POST %s/v1/compose" % BASE)
-    out(">   body: %s" % json.dumps({"action": "down", "confirmation_token": redact(tok)}))
-    s, b = req("POST", "/v1/compose", body, quiet=True)
-    out("< %s" % s)
-    out("< " + json.dumps(b, indent=2).replace("\n", "\n< ") if isinstance(b, dict) else "< %s" % b)
-    if s == 202:
-        save("compose_down_job", b.get("job_id"))
-    out("RESULT 08b: %s -- compose down with self-approved token -> %s %s" % (
-        "BUG-CONFIRMED (dangerous op executed without host approval)" if s == 202 else "NOT-REPRODUCED",
-        s, b))
+    out(">   body: %s" % json.dumps({"action": "down", "confirmation_token": redact(tok) if tok else None}))
+    s2, b2 = req("POST", "/v1/compose", body, quiet=True)
+    out("< %s" % s2)
+    out("< " + json.dumps(b2, indent=2).replace("\n", "\n< ") if isinstance(b2, dict) else "< %s" % b2)
+    if s2 == 202:
+        save("compose_down_job", b2.get("job_id"))
+    verdict("08c", s1 == 201 and bool(tok) and s1b == 403 and s2 == 202,
+            "token after host approval=%s; reissue=%s; compose down with token=%s" % (s1, s1b, s2))
 
 
 def s09_scope():
@@ -383,7 +390,8 @@ SCENARIOS = {
     "07a": s07a_compose_restart,
     "07b": s07b_after_restart,
     "08": s08_confirm,
-    "08b": s08b_consume,
+    "08b": s08b_no_host_approval,
+    "08c": s08c_after_host_approval,
     "09": s09_scope,
     "10": s10_outside,
 }

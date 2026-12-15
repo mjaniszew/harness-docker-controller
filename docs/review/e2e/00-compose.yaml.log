@@ -13,10 +13,10 @@ services:
       E2E_RUN_IMAGE: "dctl-e2e-alpine:1"
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
-      - /private/tmp/dctl-e2e.71aQOi/harness/client:/opt/client:ro
-      - /private/tmp/dctl-e2e.71aQOi/harness/scenarios.py:/opt/e2e/scenarios.py:ro
-      - /private/tmp/dctl-e2e.71aQOi/secrets:/run/secrets/dockerctl:ro
-      - /private/tmp/dctl-e2e.71aQOi/shared:/e2e-shared
+      - /private/tmp/dctl-e2e.h94VsL/harness/client:/opt/client:ro
+      - /private/tmp/dctl-e2e.h94VsL/harness/scenarios.py:/opt/e2e/scenarios.py:ro
+      - /private/tmp/dctl-e2e.h94VsL/secrets:/run/secrets/dockerctl:ro
+      - /private/tmp/dctl-e2e.h94VsL/shared:/e2e-shared
     networks:
       - bob-harness-network
 networks:

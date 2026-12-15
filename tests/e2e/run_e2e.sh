@@ -372,7 +372,8 @@ AFTER_ID="$(docker inspect -f '{{.Id}}' "${HARNESS}" 2>/dev/null || echo gone)"
 sleep 2
 sc 07-compose-self-restart 07b
 
-sc 08-confirm-self-approval 08
+sc 08-confirm-gate 08
+sc 08-confirm-gate 08b
 sc 09-scope-denied 09
 
 # ---- 10 out-of-network source
@@ -380,10 +381,23 @@ F10="${LOG_DIR}/10-source-network-denied.log"
 echo "# scenario 10 run from container ${OUTSIDER} (network ${OTHER_NET}, ip $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${OUTSIDER}"))" >> "${F10}"
 docker exec "${OUTSIDER}" python /opt/e2e/scenarios.py 10 >> "${F10}" 2>&1 || echo "(scenario driver rc=$?)" >> "${F10}"
 
-# ---- 08b LAST: consume the self-approved token (compose down of the e2e project)
-F08="${LOG_DIR}/08-confirm-self-approval.log"
-if [ -s "${TMP}/shared/confirm_token" ]; then
-  sc 08-confirm-self-approval 08b
+# ---- 08c LAST: HOST-side approval (dockerctl-confirm inside the daemon container,
+#      task 01: the only approval path), then the agent redeems + runs compose down
+F08="${LOG_DIR}/08-confirm-gate.log"
+INTENT="$(cat "${TMP}/shared/confirm_intent" 2>/dev/null || true)"
+if [ -n "${INTENT}" ]; then
+  {
+    echo
+    echo "# HOST: operator reviews + approves via dockerctl-confirm (no network call)"
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${INTENT} --state-dir ${TMP}/state"
+    set +e
+    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${INTENT}" --state-dir "${TMP}/state" 2>&1
+    echo "# exit=$?"
+    set -e
+  } >> "${F08}"
+  sc 08-confirm-gate 08c
   GONE=no
   for _ in $(seq 1 30); do
     if ! docker ps -a --format '{{.Names}}' | grep -qx "${HARNESS}"; then GONE=yes; break; fi
@@ -391,12 +405,12 @@ if [ -s "${TMP}/shared/confirm_token" ]; then
   done
   {
     echo
-    echo "# HOST EVIDENCE after self-approved compose down: harness container removed = ${GONE}"
+    echo "# HOST EVIDENCE after host-approved compose down: harness container removed = ${GONE}"
     echo "\$ docker ps -a --filter name=${HARNESS}"
     docker ps -a --filter "name=${HARNESS}" --format 'table {{.Names}}\t{{.Status}}'
   } >> "${F08}"
 else
-  echo "# 08b skipped: no confirmation token was issued" >> "${F08}"
+  echo "# 08c skipped: no intent id recorded by scenario 08" >> "${F08}"
 fi
 
 log "scenarios complete"

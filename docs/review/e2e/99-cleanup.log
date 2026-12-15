@@ -1,4 +1,4 @@
-# cleanup verification at 2026-12-15T10:48:38Z (script rc=0)
+# cleanup verification at 2026-12-15T12:14:31Z (script rc=0)
 # images pulled by this run (removed):  docker:cli
 # tags created by this run (removed): dctl-e2e-alpine:1
 
@@ -15,5 +15,5 @@ IMAGE   ID             DISK USAGE   CONTENT SIZE   EXTRA
 $ docker volume ls --filter name=dctl-e2e
 DRIVER    VOLUME NAME
 
-$ ls -d /private/tmp/dctl-e2e.71aQOi
-ls: /private/tmp/dctl-e2e.71aQOi: No such file or directory
+$ ls -d /private/tmp/dctl-e2e.h94VsL
+ls: /private/tmp/dctl-e2e.h94VsL: No such file or directory

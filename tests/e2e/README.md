@@ -72,12 +72,14 @@ confirmation token, which is a one-time token.
 | 05 | `/v1/logs` with tail, then follow (`follow_timeout_s=3`) | 200, tick lines |
 | 06 | `/v1/run` of `dctl-e2e-alpine:1 echo run-marker-e2e`, `ttl_s=12`. `docker events` on the host records the container lifecycle | the container is started and its output is captured |
 | 07 | `/v1/compose restart`, which restarts the harness itself; the host compares `StartedAt` before and after | `StartedAt` changes and the job exits 0 |
-| 08 | `/v1/compose down` returns 403 `confirm_required`. Using the **agent** token: `{approve}`, then `{intent_id}`, which returns a token. In 08b, run as the very last step, that token is spent on a compose down | self-approval should be impossible |
+| 08 | `/v1/compose down` returns 403 `confirm_required`. With the **agent** token: `{intent_id}` before approval, then `{approve}`, then `{intent_id}` again | 403, 403 `approval_not_allowed`, 403 (no self-approval; task 01) |
+| 08b | `/v1/compose down` again, still without host approval | 403 `confirm_required` |
+| 08c | last step: the host runs `docker exec dctl-e2e-daemon python3 /repo/confirm_helper.py list` / `approve <id> --state-dir <state>`. Then the agent redeems the token, asks for a second token, and runs compose down with the first | 201, 403 (one token per approval), 202, and the harness project is removed |
 | 09 | exec on an unlisted name, exec and logs on the off-network outsider, and an `sh -c` argv | 403 `scope_denied` (allowlist / membership), 400 `argv_not_allowed` |
 | 10 | requests from the outsider, which is on another bridge | 403 `source_network_denied`, before auth |
 
 dockerctl behaviour that departs from the expected result is recorded as a
-`BUG-CONFIRMED` result. The test does not "fix" it. Scenario 08b runs last
+`BUG-CONFIRMED` result. The test does not "fix" it. Scenario 08c runs last
 because it really does take down the harness's compose project. That project
 is only the e2e harness: its project name is `dctl-e2e-harness`, not
 `bob-the-agent`.

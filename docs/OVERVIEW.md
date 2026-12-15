@@ -21,7 +21,9 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 - **Exec/logs/run/jobs surface**: bounded exec + log ring buffers, `/v1/run`
   ephemeral workloads with TTL caps, in-flight job registry.
 - **Confirm gate**: host-side intent store with one-time 10-min tokens
-  bound to op+payload (dockerctl/gate.py).
+  bound to op+payload+owner (dockerctl/gate.py). Approval is host-only via
+  `dockerctl-confirm` (confirm_helper.py), which writes the store directly;
+  the API refuses approvals (`403 approval_not_allowed`). RUNBOOK section M.
 - **Self-update + watchdog host tooling**: SelfUpdateDriver
   (dockerctl/selfupdate.py, record-last-good -> health-gated recreate with
   fail-closed rollback) plus the independent host watchdog
@@ -53,6 +55,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 8. Audit-log rotation: RUNBOOK section H.
 9. Compose image allowlist rules: RUNBOOK section I.
 10. Secrets hygiene: RUNBOOK section L.
+11. Confirm gate approval (dockerctl-confirm): RUNBOOK section M.
 
 ## Pointers
 

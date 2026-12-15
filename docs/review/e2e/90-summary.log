@@ -3,13 +3,14 @@ RESULT 02: PASS -- statuses=[401, 401, 401] code=unauthorized
 RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200
 RESULT 04: PASS -- uname -a state=exited exit=0 stream_has_output=True; echo hi state=exited exit=0 stream_has_output=True
 RESULT 05: PASS -- tail lines=['tick 0', 'tick 1', 'tick 2', 'tick 3']; follow chunks=2 in 3.1s
-RESULT 06a: PASS -- run accepted status=202 body={'container_id': '69c6c821e15a3deada9f70dbe84097a691a0bdb7a4009e7c2431659d54d6b3f9', 'job_id': 'e8f7810f7f6a442c82cf7f6f1441fbc4'}
+RESULT 06a: PASS -- run accepted status=202 body={'container_id': 'db54a70f9444ca01811c0816c512e8dff5218cdea07a355f4f47a2c9912100b8', 'job_id': 'a1a2033cbb7743d08793e0cdd24ba426'}
 OBSERVATION 06: job state after ttl = 'exited', exit_code=0, stream has marker=False
 HOST RESULT 06: BUG-CONFIRMED -- container created but NEVER started (events: create destroy ); API still reported state=exited exit_code=0 and no output
-RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '980f7c5a287b424baeab547a6e066387'}
-HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T10:48:06.478127882Z -> 2026-12-15T10:48:31.979731547Z (same container id: yes)
+RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '1deca833a80342b3b95a287f88693f2d'}
+HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T12:13:59.158796631Z -> 2026-12-15T12:14:24.745041545Z (same container id: yes)
 RESULT 07b: PASS -- compose job state=exited exit=0
-RESULT 08: BUG-CONFIRMED (agent can self-approve) -- down=403 confirm_required; pre-approval token=403; approve(agent token)=200; token=201 issued
-RESULT 08b: BUG-CONFIRMED (dangerous op executed without host approval) -- compose down with self-approved token -> 202 {'job_id': '1d1399faf911444c941576270fed75c7'}
+RESULT 08: PASS -- down=403 confirm_required; pre-approval token=403; approve(agent token)=403 approval_not_allowed; token after attempt=403
+RESULT 08b: PASS -- compose down (no approval) -> 403 confirm_required
+RESULT 08c: PASS -- token after host approval=201; reissue=403; compose down with token=202
 RESULT 09: PASS -- unlisted=403 scope_denied/allowlist; off-network=403 scope_denied/membership; logs off-network=403 scope_denied; sh=400 argv_not_allowed; ghost=403 scope_denied
 RESULT 10: PASS -- health=403 source_network_denied; version(valid token)=403 source_network_denied; exec=403 source_network_denied
