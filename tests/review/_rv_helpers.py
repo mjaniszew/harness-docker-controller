@@ -13,7 +13,13 @@ CLEAN_COMPOSE = (
     "  bob-the-agent:\n"
     "    image: bob-the-agent:1.0.3\n"
     "    networks: [testnet]\n"
+    # task 07: compose networks must be declared external (operable)
+    "networks:\n"
+    "  testnet:\n"
+    "    external: true\n"
 )
+# task 07: argv policy is default-deny; review tests use an explicit set
+TEST_ARGV_PREFIX = ["true", "echo", "cat", "ls", "sleep", "uname", "grep"]
 
 
 def limits(**over):
@@ -35,7 +41,8 @@ def make_cfg(tmp, containers=None, operable=("testnet",), images_allow=("bob-the
         networks=SimpleNamespace(operable=tuple(operable)),
         limits=limits(**limit_over),
         containers=dict(containers if containers is not None else {"agent": "^bob-the-agent$"}),
-        compose=SimpleNamespace(pinned_project_dir=str(tmp), compose_files=["compose.yaml"]),
+        compose=SimpleNamespace(pinned_project_dir=str(tmp), compose_files=["compose.yaml"],
+                                bind_allow=[]),
         images=SimpleNamespace(allow=list(images_allow)),
     )
 
@@ -105,7 +112,7 @@ def make_api(tmp, executor=None, contract=False, sup=None, limiter=None, cfg=Non
         limiter=limiter,
         executor=executor,
         contract=contract,
-        argv_rules=ArgvRules(),
+        argv_rules=ArgvRules(prefix=list(TEST_ARGV_PREFIX)),
     )
     api._rv_sup = sup
     return api
