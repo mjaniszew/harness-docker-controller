@@ -167,3 +167,22 @@ def test_cli_works_without_base_url_env(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.DockerCtlClient, "health", lambda self: seen.append(self.base_url) or Res())
     assert cli.main(["--secrets-dir", str(tmp_path), "health"]) == 0
     assert seen == ["http://gw:8443"]
+
+
+def test_cli_options_before_double_dash_are_not_swallowed():
+    """The SKILL.md recipe: options between the image and `--` must be parsed
+    as options, and everything after `--` (even -m/-q) is the argv."""
+    import importlib.util
+
+    from _rv_helpers import REPO_ROOT
+
+    spec = importlib.util.spec_from_loader("cli2", loader=None)
+    cli = importlib.util.module_from_spec(spec)
+    exec(compile((REPO_ROOT / "client" / "dockerctl").read_text(), "dockerctl", "exec"), cli.__dict__)
+    a = cli._build_parser().parse_args(
+        ["run", "python:3.13-slim", "--workspace", "/app/projects/x", "--ttl-s", "600",
+         "--", "python3", "-m", "pytest", "-q"])
+    assert a.workspace == "/app/projects/x" and a.ttl_s == 600
+    assert a.argv == ["python3", "-m", "pytest", "-q"]
+    b = cli._build_parser().parse_args(["exec", "sbx", "--", "ls", "-la"])
+    assert b.argv == ["ls", "-la"]

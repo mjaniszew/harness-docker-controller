@@ -1,55 +1,89 @@
 ---
 name: dockerctl
-description: Control Docker containers on your own network through the host's dockerctl daemon - run commands in containers, start throwaway or sandbox containers to test programs in isolation, read logs, restart or update yourself.
-when_to_use: When you need to test a program in an isolated container, inspect or restart a sibling container, read container logs, or restart/update your own container after changing yourself.
+description: Manage Docker containers on your own network through the host's dockerctl controller - test code in isolated sandbox or throwaway containers (your project mounted at /workspace), run commands in containers, read logs, restart siblings, and restart or update yourself.
+when_to_use: When you must build or test code in an isolated container, run a command in a sibling container, read container logs, restart a container, or restart/update your own container after changing yourself.
 ---
 
-# dockerctl
+# dockerctl: container control from inside an agent container
 
-The host runs `dockerctl`, which lets this container operate containers on the
-same Docker network(s). Use the `dockerctl` CLI (`client/dockerctl`, copied
-into the image) or, in a pydantic-ai agent, the `DockerCtl` capability
-(`client/pydantic_ai_dockerctl.py`). Both talk to `https://GATEWAY:8443`, with
-the token and CA read from `/run/secrets/dockerctl/{token,ca.crt}`.
+The host runs the **dockerctl** controller. From this container you can operate
+containers on your own Docker network, and **only** those: sandboxes and runs you
+create, plus the configured sibling containers. You talk to it with the CLI:
 
-## What to use when
+    DCTL=/opt/dockerctl/client/dockerctl        # (python3; no install needed)
+    $DCTL health                                # -> {"status": 200, "body": {"status": "ok"}}
 
-| Goal | CLI | pydantic-ai tool |
-|---|---|---|
-| daemon reachable? | `dockerctl health` | `docker_health` |
-| what can I touch? | `dockerctl containers` | `list_containers` |
-| run a command in a container (no shell) | `dockerctl exec <container> -- argv...` then `dockerctl exec-stream <job>` | `exec_in_container` |
-| test a program in a throwaway container | `dockerctl run <image> -- argv...` | `run_ephemeral` |
-| long-lived isolated sandbox | `dockerctl sandbox-create <image> --name-suffix x` (remove it later with `container-delete`) | `create_sandbox` / `remove_container` |
-| logs | `dockerctl logs <container> --tail 200` | `container_logs` |
-| restart / stop / start a sibling | `dockerctl container-restart <name>` | `restart_container` |
-| restart myself after changing myself | `dockerctl self-restart` | `restart_self` |
-| deploy a new image of myself | `dockerctl self-update <image>` (approval) | `update_self` |
+No environment variables are needed. The URL, token and CA come from
+`/run/secrets/dockerctl/{base_url,token,ca.crt}`. Output is JSON on stdout
+(rc 0); errors go to stderr as JSON (rc 1), with `error.code` and `guidance`.
+Never print the token.
 
-## Host approval (you cannot approve)
+## Test your code in an isolated container (the usual recipe)
 
-Removing a configured container, `compose down`/deploys, `up`/`build` of a changed
-compose model, and `self-update` need a human on the host. The daemon answers
-`403 confirm_required` with an `intent_id`.
-1. Stop and ask the user to run on the host: `dockerctl-confirm approve <intent_id>`.
-2. Once it's approved, redeem the intent and repeat the call with the token:
-   `dockerctl confirm-redeem <intent_id>`, then the same command with
-   `--confirmation-token <token>`.
+Your project path as **you** see it (for example `/app/projects/my-app`) can be
+mounted into the container at `/workspace`, which is also its working directory.
 
-The pydantic-ai capability does this for you. The run ends with `DeferredToolRequests`;
-after approval, resume with
-`DeferredToolResults(approvals={id: True}, metadata=requests.metadata)`.
+    # 1. one-shot: run the tests and get output + exit code (container auto-removed)
+    $DCTL run python:3.13-slim --workspace /app/projects/my-app --ttl-s 600 -- python3 -m pytest -q
+    #    -> {"body": {"job_id": "...", "container": "dockerctl-run-..."}}
+    $DCTL exec-stream <job_id>           # stdout/stderr events + {"exit_code": N}
+
+    # 2. or a sandbox you keep for several steps
+    $DCTL sandbox-create python:3.13-slim --name-suffix myapp \
+          --workspace /app/projects/my-app --argv '["sleep","3600"]'
+    $DCTL exec dockerctl-sbx-myapp -- pip install -r requirements.txt
+    $DCTL exec-stream <job_id>
+    $DCTL exec dockerctl-sbx-myapp -- python3 -m pytest -q
+    $DCTL exec-stream <job_id>
+    $DCTL container-delete dockerctl-sbx-myapp      # always clean up your sandboxes
+
+Rules the controller enforces. Adapt rather than fight them:
+- **Images** must be allowlisted and carry an explicit tag (`python:3.13-slim`,
+  `node:24-slim`, ...; never `:latest`). If you get `image_not_allowed`, pick another
+  allowlisted image.
+- **Commands are argv without a shell.** `sh`, `bash`, `/bin/sh`, `env`, `busybox`
+  and wrappers are refused, and only configured programs are allowed
+  (`argv_not_allowed`). Run tools directly: `python3 -m pytest`, `npm test`,
+  `make test`. Put multi-step logic in a script inside the workspace and run it
+  with `python3 script.py`.
+- `--workspace` must lie under the shared projects root. Escapes get `scope_denied`.
+- Sandboxes and runs are confined: no privileges, no capabilities, limited CPU,
+  memory and pids, attached to your network only.
+
+## Other operations
+
+| Goal | Command |
+|---|---|
+| what can I touch? | `$DCTL containers`, `$DCTL container <name>` |
+| run a command in a sibling container | `$DCTL exec <name> -- argv...` then `$DCTL exec-stream <job_id>` |
+| logs | `$DCTL logs <name> --tail 200` (`--since 60`, `--follow`) |
+| restart / stop / start a sibling | `$DCTL container-restart <name>` (also `-stop`, `-start`) |
+| **restart yourself** (after changing yourself) | `$DCTL self-restart` |
+| deploy a new image of yourself | `$DCTL self-update <image:tag>` (host approval) |
+| list your running jobs | `$DCTL jobs` |
 
 ## Restarting yourself
 
-`self-restart` answers first, then the daemon restarts this container about 1 s later.
-Save your state before calling it. Afterwards, poll `dockerctl health` until it
-returns ok; the first call may absorb one 403.
+`self-restart` answers first, then the controller restarts **this** container about
+1 s later. Save your state and finish your reply before calling it. Afterwards,
+poll `$DCTL health` until it returns ok; the first call may absorb one 403.
 
-## Safety
+## Host approval (you can never approve)
 
-- Commands run without a shell, and shells/wrappers (`sh`, `/bin/sh`, `env`, `busybox`...) are refused.
-- Mutating calls carry an `Idempotency-Key` (the CLI generates one; pass `--idempotency-key` to
-  make a retry replay-safe), so a repeated call is replayed by the daemon instead of
-  executed twice.
-- Never print or log the token.
+Removing a configured container, compose changes and deploys, and `self-update`
+need a human on the host. The answer is `403 confirm_required` with
+`error.fields.intent_id`.
+1. Stop and tell the user: a host operator must run `dockerctl-confirm approve <intent_id>`.
+2. After approval: `$DCTL confirm-redeem <intent_id>` returns `confirmation_token`.
+   Repeat the same command with `--confirmation-token <token>`.
+
+pydantic-ai agents can use the `DockerCtl` capability
+(`/opt/dockerctl/client/pydantic_ai_dockerctl.py`) instead of the CLI. It has the
+same operations as tools. With `approval_mode="defer"` it raises `ApprovalRequired`;
+with `"return"` it returns the approve command for you to relay.
+
+## Safety notes
+
+- Every mutating call carries an `Idempotency-Key`. Pass `--idempotency-key <k>`
+  to make a retry safe: the controller replays instead of running twice.
+- Containers you create are labelled as yours. Remove them when you're done.

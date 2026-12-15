@@ -70,8 +70,10 @@ def _build_parser():
         sub = subparsers.add_parser(name, help=helptext)
         for pos in positionals:
             if pos == "argv":
-                sub.add_argument("argv", nargs=argparse.REMAINDER,
-                                 help="command argv (put it after --)")
+                # nargs="*" (not REMAINDER): options before `--` still parse;
+                # everything after `--` (even -m/-q) is the command argv
+                sub.add_argument("argv", nargs="*",
+                                 help="command argv, after --  (e.g. -- python3 -m pytest -q)")
             else:
                 sub.add_argument(pos)
         for opt, kind in options.items():

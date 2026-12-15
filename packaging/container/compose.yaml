@@ -1,0 +1,25 @@
+# dockerctl container deployment (task 09). Prepare first with
+#   packaging/container/deploy.sh init     (CA, cert, token, ini, agent secrets)
+# then
+#   packaging/container/deploy.sh up
+#
+# SECURITY: this container holds /var/run/docker.sock (root-equivalent). It
+# runs in the HOST network namespace (so it can bind the agent networks'
+# gateway IPs and see real peer IPs) and must NEVER join an agent network.
+name: dockerctl
+services:
+  dockerctl:
+    build:
+      context: ../..
+      dockerfile: packaging/container/Dockerfile
+    image: dockerctl:${DOCKERCTL_VERSION:-0.1.0}
+    container_name: dockerctl
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DOCKERCTL_HOME:?set DOCKERCTL_HOME}/state:/var/lib/dockerctl
+      - ${DOCKERCTL_HOME:?set DOCKERCTL_HOME}/etc:/etc/dockerctl:ro
+      # host paths the daemon must SEE at the same path (read-only): the
+      # [sandbox] workspace_root (realpath checks) and the pinned compose dir
+      - ${DOCKERCTL_HOST_SHARE:-/var/empty}:${DOCKERCTL_HOST_SHARE:-/var/empty}:ro

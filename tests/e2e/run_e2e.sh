@@ -21,6 +21,11 @@ HARNESS="dctl-e2e-harness"
 TARGET="dctl-e2e-target"
 OUTSIDER="dctl-e2e-outsider"
 CLI_SRC="dctl-e2e-cli-src"
+# task 09: E2E_DAEMON=image runs the packaged daemon image instead of the
+# stock python image + repo bind mount (default: source)
+E2E_DAEMON="${E2E_DAEMON:-source}"
+DAEMON_IMAGE="dctl-e2e-dockerctl:t09"
+if [ "${E2E_DAEMON}" = "image" ]; then CONFIRM_CMD="dockerctl-confirm"; else CONFIRM_CMD="python3 /repo/confirm_helper.py"; fi
 PROJECT="dctl-e2e-harness"
 RUN_TAG="dctl-e2e-alpine:1"
 PY_IMG="python:3.13-slim"
@@ -320,6 +325,17 @@ docker run -d --name "${OUTSIDER}" --network "${OTHER_NET}" --init \
 docker compose --project-directory "${TMP}/${PROJECT}" -f "${TMP}/${PROJECT}/compose.yaml" \
   up -d >> "${LOG_DIR}/00-setup.log" 2>&1
 
+if [ "${E2E_DAEMON}" = "image" ]; then
+  # task 09: the PACKAGED image (packaging/container/Dockerfile), not the repo bind mount
+  log "E2E_DAEMON=image: building ${DAEMON_IMAGE}"
+  docker build -q -f "${REPO}/packaging/container/Dockerfile" -t "${DAEMON_IMAGE}" "${REPO}" \
+    >> "${LOG_DIR}/00-setup.log" 2>&1
+  TAGGED="${TAGGED} ${DAEMON_IMAGE}"
+  docker run -d --name "${DAEMON}" --network host \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v "${TMP}:${TMP}" \
+    "${DAEMON_IMAGE}" --config "${TMP}/state/dockerctl.ini" >/dev/null
+else
 docker run -d --name "${DAEMON}" --network host \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "${REPO}:/repo:ro" \
@@ -328,6 +344,7 @@ docker run -d --name "${DAEMON}" --network host \
   -v "${TMP}/bin/docker-compose:/usr/local/libexec/docker/cli-plugins/docker-compose:ro" \
   -e PYTHONDONTWRITEBYTECODE=1 -w /repo \
   "${PY_IMG}" python -m dockerctl.dockerctl --config "${TMP}/state/dockerctl.ini" >/dev/null
+fi
 
 {
   echo "\$ docker ps --filter name=dctl-e2e"
@@ -419,11 +436,11 @@ if [ -n "${PAI_INTENT}" ] && [ "${PAI_INTENT}" != "NONE" ]; then
   {
     echo
     echo "# HOST: phase 1 ended with intent ${PAI_INTENT}; ${VICTIM} state=${V_PHASE1} (must still exist)"
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${PAI_INTENT} --state-dir ${TMP}/state"
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" ${CONFIRM_CMD} list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} approve ${PAI_INTENT} --state-dir ${TMP}/state"
     ARC=0
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${PAI_INTENT}" --state-dir "${TMP}/state" 2>&1 || ARC=$?
+    docker exec "${DAEMON}" ${CONFIRM_CMD} approve "${PAI_INTENT}" --state-dir "${TMP}/state" 2>&1 || ARC=$?
     echo "# exit=${ARC}"
   } >> "${F03B}" 2>&1
   touch "${TMP}/shared/pai_approved"
@@ -700,11 +717,11 @@ host_approve() { # host_approve <log-file>
   {
     echo
     echo "# HOST: operator approves the self-update intent via dockerctl-confirm"
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${intent} --state-dir ${TMP}/state"
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" ${CONFIRM_CMD} list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} approve ${intent} --state-dir ${TMP}/state"
     local arc=0
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${intent}" --state-dir "${TMP}/state" 2>&1 || arc=$?
+    docker exec "${DAEMON}" ${CONFIRM_CMD} approve "${intent}" --state-dir "${TMP}/state" 2>&1 || arc=$?
     echo "# exit=${arc}"
   } >> "$1"
 }
@@ -837,11 +854,11 @@ if [ -n "${INTENT}" ]; then
   {
     echo
     echo "# HOST: operator reviews + approves via dockerctl-confirm (no network call)"
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py list --state-dir ${TMP}/state"
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py list --state-dir "${TMP}/state" 2>&1 || true
-    echo "\$ docker exec ${DAEMON} python3 /repo/confirm_helper.py approve ${INTENT} --state-dir ${TMP}/state"
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} list --state-dir ${TMP}/state"
+    docker exec "${DAEMON}" ${CONFIRM_CMD} list --state-dir "${TMP}/state" 2>&1 || true
+    echo "\$ docker exec ${DAEMON} ${CONFIRM_CMD} approve ${INTENT} --state-dir ${TMP}/state"
     set +e
-    docker exec "${DAEMON}" python3 /repo/confirm_helper.py approve "${INTENT}" --state-dir "${TMP}/state" 2>&1
+    docker exec "${DAEMON}" ${CONFIRM_CMD} approve "${INTENT}" --state-dir "${TMP}/state" 2>&1
     echo "# exit=$?"
     set -e
   } >> "${F08}"
