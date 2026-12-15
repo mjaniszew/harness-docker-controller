@@ -5,36 +5,53 @@ Operator runbook for the dockerctl daemon. Paths: the daemon state root is
 `/run/secrets/dockerctl` (read-only directory mount). All commands are quoted
 exactly as they should be run; token material is never printed or logged.
 
-### A. Install + verification
+### A. Install + verification (task 05)
 
-Perform the steps in this exact order; each step carries its verify command.
+Requirements on the Linux host: systemd, python3, openssl, the docker CLI and
+a `docker` group (the daemon runs as user `dockerctl` in that group).
 
-1. Empty git repo created by the user; agent commits locally, NEVER pushes
-   (pushing is the user's action).
-   Verify: `git status --short --branch`
-2. Review config/dockerctl.example.ini; install 0640 to
-   /etc/dockerctl/dockerctl.ini; edit allowlists. Provision [auth] keys
-   (>=1 opaque 64-hex key in keys and/or keys_file 0600, one key per line)
-   BEFORE first start - boot is fail-closed on zero keys.
-   Verify: `stat -c "%a %U:%G" /etc/dockerctl/dockerctl.ini`
-3. `sudo ./install.sh --dry-run` - prints every action, changes nothing.
-4. `sudo ./install.sh` - creates user dockerctl (+docker group), generates
-   CA + server cert with an IP SAN per resolved accept_from gateway, writes
-   one-line tokens/token, renders+enables the unit; verify:
-   `systemctl is-active dockerctl` -> active.
-5. Network-gate verification: "ss -ltnp piped to grep 8443 shows one bound
-   listener per accept_from gateway; none on 0.0.0.0" then from a member
-   container /health -> 200; a non-member bridge probe -> 403
-   source_network_denied.
-6. Add RO mount to agent compose: host tokens/ -> /run/secrets/dockerctl:ro;
-   the mount must contain ONLY token, ca.crt (plus token.grace during
-   rotation) - nothing else ever lives in this mount.
-   Verify: `ls -1 /run/secrets/dockerctl` (member container) shows only
-   token, ca.crt (plus token.grace during rotation).
-7. From container: `dockerctl health` and raw
-   `curl --cacert ... https://GATEWAY-HOST:8443/health` - both 200.
-8. `sudo tail -n 1 /var/lib/dockerctl/audit/audit.jsonl` - record appeared,
-   incl. peer_ip / source_network / identity_source.
+1. `sudo ./install.sh --dry-run` prints every step, masks secrets and **writes nothing**.
+2. Choose the deployment knobs (environment):
+
+   | Variable | Meaning | Default |
+   |---|---|---|
+   | `DOCKERCTL_ACCEPT_FROM` | networks whose members may call (space-separated) | `bob-the-agent-network` |
+   | `DOCKERCTL_OPERABLE` | networks whose containers may be operated | = accept_from |
+   | `DOCKERCTL_COMPOSE_DIR` | pinned compose project dir | `/opt/data/projects/bob-the-agent` |
+   | `DOCKERCTL_AGENT_SERVICE` | compose service the agent runs as (`[compose] agent_service`) | `bob-the-agent` |
+   | `DOCKERCTL_AGENT_NAME` / `DOCKERCTL_PROJECT_NAME` | watchdog container / compose project | = the service |
+   | `PREFIX` | install under a fake root (packaging, tests) | empty |
+
+3. `sudo DOCKERCTL_ACCEPT_FROM=... ./install.sh` does the following:
+   - creates user `dockerctl` (docker group)
+   - resolves every accept_from gateway (fail-closed; never 0.0.0.0)
+   - copies `dockerctl/`, `packaging/`, `config/` and `confirm_helper.py` to `/opt/dockerctl`
+   - creates the internal CA (kept on re-runs)
+   - issues a server cert with **one IP SAN per gateway** (strict-verified, unencrypted key 0640)
+   - creates the agent token `tokens/token` 0640 (kept on re-runs)
+   - publishes `tokens/ca.crt` 0644
+   - renders `/etc/dockerctl/dockerctl.ini` 0640 once (`--force-config` re-renders)
+   - installs `dockerctl.service`, `dockerctl-watchdog.service`/`.timer`,
+     `/usr/local/bin/dockerctl-watchdog`, `/usr/local/bin/dockerctl-confirm`,
+     `/etc/dockerctl/watchdog.env` and `/etc/logrotate.d/dockerctl`
+   - enables `dockerctl.service` and `dockerctl-watchdog.timer` (`--no-enable` skips this)
+
+   Verify: `systemctl is-active dockerctl` → `active`.
+4. Review `/etc/dockerctl/dockerctl.ini`: `[containers]`, `[images] allow`,
+   `[argv_rules]` (default deny without rules), `[compose] bind_allow`, `[run]`.
+   Then `sudo systemctl restart dockerctl`.
+5. Network-gate check:
+   - `ss -ltnp | grep 8443` shows one listener per accept_from gateway and none on 0.0.0.0.
+   - From a member container, `/health` returns 200.
+   - From a non-member, the response is 403 `source_network_denied`.
+6. Agent mount: host `tokens/` → `/run/secrets/dockerctl:ro` (a directory mount;
+   it holds only `token`, `ca.crt`, plus `token.grace` during rotation).
+7. From the agent container, `dockerctl health` and
+   `curl --cacert /run/secrets/dockerctl/ca.crt https://GATEWAY:8443/health` both return 200.
+8. `sudo tail -n 1 /var/lib/dockerctl/audit/audit.jsonl` shows the request record.
+
+Proof on a real systemd host (throwaway container): `tests/e2e/install_systemd.sh`
+(transcript `docs/review/e2e/20-install-systemd.log`).
 
 ### B. Token rotation runbook (8.8 mechanics)
 
@@ -123,18 +140,29 @@ Supervised drill: deploy an image whose healthcheck fails. The driver
 rolls back to `<repo>:last-good` automatically, and the stack survives. The
 e2e harness runs this drill on every run (`tests/e2e`, scenario 16).
 
-### E. Watchdog incident runbook (SS8.7)
+### E. Watchdog incident runbook (task 05)
 
-- systemd timer (dockerctl-watchdog.timer, 30 s) runs
-  packaging/dockerctl-watchdog.sh; it inspects container healthcheck state
-  via docker inspect, NEVER touches the docker daemon itself, and only
-  recreates agent containers from the last-good recorded state.
-- Guards: counts failures only against a container whose uptime exceeds the
-  compose start_period (120 s); acquires an exclusive flock on a host lock
-  file (single-writer: skips acting while the daemon's state file records an
-  update in flight or within a cool-down after a recreate).
-- Incident records append as JSONL to
-  /var/lib/dockerctl/watchdog/incidents.jsonl.
+- **How it runs:** `dockerctl-watchdog.timer` (30 s) runs `/usr/local/bin/dockerctl-watchdog`
+  (`packaging/dockerctl-watchdog.sh`) as root in group docker.
+  - Configured by `/etc/dockerctl/watchdog.env`, written by the installer:
+    `DOCKERCTL_COMPOSE_DIR`, `DOCKERCTL_AGENT_SERVICE` (= `[compose] agent_service`),
+    `DOCKERCTL_AGENT_NAME`, `DOCKERCTL_PROJECT_NAME`.
+  - Its unit has `ReadWritePaths=/var/lib/dockerctl`.
+- **Skip rule:** while the **last** `inflight` record in `last-good.jsonl` is `true`,
+  it skips (`skip_inflight`). A completed self-update appends `{"inflight": false}`,
+  which re-arms the watchdog.
+- **Guards:**
+  - a non-blocking flock (single writer)
+  - no action while health is `healthy`/`starting`/`none`
+  - failures count only when uptime exceeds the start period (120 s)
+  - recreate only after `DOCKERCTL_FAIL_THRESHOLD` (4 × 30 s ≈ 2 min) sustained failures
+- **Action:** an override pinning `<agent_service>` to the last `tag` record (or its
+  digest when the tag is gone), then
+  `docker compose … up -d --no-deps --force-recreate <agent_service>`.
+  **No `:latest` fallback:** when neither the tag nor the digest exists, it records
+  `no_last_good_image` and takes no action.
+- **Incidents:** written as JSONL to `/var/lib/dockerctl/watchdog/incidents.jsonl`.
+  The watchdog never touches the docker daemon itself.
 
 ### F. Unreachable-daemon diagnosis ("when the API is unreachable")
 
@@ -157,31 +185,49 @@ Operator checklist:
 
 ### G. Uninstall and cleanup
 
-- `sudo systemctl disable --now dockerctl dockerctl-watchdog.timer`
-- remove the rendered unit files, the agent compose RO-mount reference,
-  /etc/dockerctl/dockerctl.ini; retain or archive /var/lib/dockerctl (audit
-  trail) per site policy
-- `sudo ./install.sh --uninstall` only when the installer provides it.
-  Checked: install.sh supports exactly `--dry-run` and `-h|--help`; any
-  other argument exits 2, so NO uninstall flag is provided. Manual removal
-  per the bullet list above (plus `usermod -rG docker dockerctl` and
-  `userdel dockerctl` if you also retire the service user) is the path.
-- Artifacts the install created: user dockerctl (+docker group membership),
-  CA certs (/var/lib/dockerctl/ca), server cert + key
-  (/var/lib/dockerctl/server.crt, server.key), tokens/ dir + one-line
-  tokens/token, the rendered /etc/dockerctl/dockerctl.ini, the systemd unit
-  /etc/systemd/system/dockerctl.service, and the state dir /var/lib/dockerctl
-  (audit/, confirm/, last-good.jsonl, watchdog/, watchdog-override.yaml).
+The installer has no uninstall flag. Remove manually:
 
-### H. Audit-volume note
+    sudo systemctl disable --now dockerctl.service dockerctl-watchdog.timer
+    sudo rm -f /etc/systemd/system/dockerctl.service \
+               /etc/systemd/system/dockerctl-watchdog.service \
+               /etc/systemd/system/dockerctl-watchdog.timer \
+               /usr/local/bin/dockerctl-watchdog /usr/local/bin/dockerctl-confirm \
+               /etc/logrotate.d/dockerctl
+    sudo systemctl daemon-reload
+    sudo rm -rf /opt/dockerctl /etc/dockerctl       # config incl. watchdog.env
+    # archive or remove the state (audit trail, CA, token, confirm store):
+    sudo rm -rf /var/lib/dockerctl
+    sudo userdel dockerctl
 
-"off-network denial attempts are pre-auth and not rate-limited; logrotate
-covers rotation, and a coarse per-IP deny counter (NDJSON-only) absorbs
-scanner noise beyond a threshold."
+Artifact inventory:
+- user `dockerctl`
+- `/opt/dockerctl` (code)
+- `/etc/dockerctl/{dockerctl.ini,watchdog.env}`
+- the three units
+- the two `/usr/local/bin` wrappers
+- `/etc/logrotate.d/dockerctl`
+- `/var/lib/dockerctl`:
+  - `ca/`, `server.crt`, `server.key`
+  - `tokens/{token,ca.crt}`
+  - `audit/`, `confirm/`, `compose/`, `watchdog/`
+  - `last-good.jsonl`, `watchdog-override.yaml`
 
-Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
-file list was never delivered; audit rotation currently relies on host
-logrotate configuration by the operator. See P4-summary.md.
+Also remove the agent's `/run/secrets/dockerctl` mount.
+
+### H. Audit volume and log rotation (task 05)
+
+`/etc/logrotate.d/dockerctl` (from `config/logrotate.dockerctl`) rotates:
+- `audit/*.jsonl`
+- `confirm/*.jsonl`
+- `watchdog/incidents.jsonl`
+
+It runs daily or at 50 MiB, keeps 14 rotations compressed, and uses `create 0640 root dockerctl`.
+Rename-and-create is safe because the daemon opens these files per write.
+Rotating `confirm/*.jsonl` drops old intents and tokens, which fails closed: they
+are refused as `confirm_expired`.
+
+Off-network denial attempts are pre-auth and not rate-limited, so scanner noise
+lands in the audit log. Rotation bounds it.
 
 ### I. Compose model rules and approval (task 07; P3 minor 1)
 

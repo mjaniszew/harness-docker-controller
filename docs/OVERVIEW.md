@@ -69,7 +69,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 
 ## Quickstart
 
-1. Install + verification steps (ordered, each with its verify command):
+1. Install + verification steps (install.sh knobs, artifacts, verify commands):
    docs/RUNBOOK.md section A.
 2. Token rotation mechanics and the directory-mount rule: RUNBOOK section B.
 3. First request after a recreate returns one 403: RUNBOOK section C.
@@ -90,9 +90,7 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 Design detail and decision history: IMPLEMENTATION-PLAN.md and
 DESIGN-PROPOSALS.md in the project results dir.
 
-Known gap (P1-P4): config/logrotate.dockerctl from the implementation plan's
-file list was never delivered; audit rotation currently relies on host
-logrotate configuration by the operator. See P4-summary.md.
+Log rotation: config/logrotate.dockerctl (installed by install.sh; RUNBOOK section H).
 
 Review (2026-12-15): architecture/code review, requirements gap, test report and
 e2e evidence live in `docs/review/`; follow-up tasks in `docs/tasks/README.md`.
