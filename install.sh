@@ -219,7 +219,8 @@ publish_ca() {
 # deployment steps
 # ---------------------------------------------------------------------------
 ensure_user() {
-  run getent group docker >/dev/null 2>&1 || {
+  log "+ getent group docker"
+  getent group docker >/dev/null 2>&1 || {
     log "ERROR: host is not a docker host (no docker group)"; exit 1; }
   if [[ "${DRY_RUN}" -eq 0 ]] && id "${SERVICE_USER}" >/dev/null 2>&1; then
     log "user ${SERVICE_USER} exists; ensuring docker group membership"
@@ -235,6 +236,14 @@ make_dirs() {
     "${STATE_DIR}/compose" "${STATE_DIR}/watchdog" "${CA_DIR}" "${SERVER_DIR}" "${ETC_DIR}"
   run chmod 0750 "${STATE_DIR}" "${STATE_DIR}/tokens"
   run chmod 0700 "${CA_DIR}"
+  # the state root stays root:dockerctl 0750 (no systemd StateDirectory),
+  # so pre-create what the daemon writes at the top level
+  run mkdir -p "${STATE_DIR}/.docker"
+  run chmod 0700 "${STATE_DIR}/.docker"
+  if [[ ! -e "${STATE_DIR}/last-good.jsonl" ]]; then
+    run touch "${STATE_DIR}/last-good.jsonl"
+  fi
+  run chmod 0640 "${STATE_DIR}/last-good.jsonl"
 }
 
 deploy_code() {
@@ -298,10 +307,15 @@ exec python3 /opt/dockerctl/confirm_helper.py \"\$@\""
 }
 
 set_ownership() {
+  # Every run re-asserts the layout (task 05 systemd finding): the CA is
+  # root-only; the daemon user owns only what it writes.
   own "root:${SERVICE_USER}" "${STATE_DIR}" "${STATE_DIR}/tokens" "${KEY_FILE}" "${TOKEN_FILE}" \
-    "${CONFIG_INI}"
+    "${STATE_DIR}/tokens/ca.crt" "${CONFIG_INI}"
+  own -R root:root "${CA_DIR}"
+  own root:root "${CA_DIR}/ca.key"
   own -R "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}/audit" "${STATE_DIR}/confirm" \
-    "${STATE_DIR}/compose"
+    "${STATE_DIR}/compose" "${STATE_DIR}/.docker"
+  own "${SERVICE_USER}:${SERVICE_USER}" "${STATE_DIR}/last-good.jsonl"
 }
 
 enable_services() {

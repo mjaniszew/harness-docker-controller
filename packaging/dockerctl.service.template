@@ -34,7 +34,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 
 # Read-write state root (audit log, tokens on rotation); config tree read-only.
-StateDirectory=dockerctl
+# task 05: NO StateDirectory= - systemd would chown /var/lib/dockerctl
+# (incl. the CA key) to the daemon user on every start; install.sh owns
+# the layout and the daemon only gets write access below:
 ReadWritePaths=/var/lib/dockerctl
 ReadOnlyPaths=/etc/dockerctl
 
