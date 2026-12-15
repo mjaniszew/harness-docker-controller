@@ -307,7 +307,11 @@ route table, and a test fails if any surface misses a route.
 | Skill | `skills/dockerctl/SKILL.md` | for the `Skills` capability of `pydantic-ai-harness[skills]`: `Skills('<dir containing dockerctl/>')` |
 
 Connection and trust:
-- Base URL `https://GATEWAY:8443`.
+- Base URL `https://GATEWAY:8443`: `base_url`, else env `DOCKERCTL_BASE_URL`
+  (CLI), else `<secrets_dir>/base_url`, else `/run/secrets/dockerctl/base_url`
+  (task 09). The file default lets agents whose child processes get a filtered
+  environment (Hermes, opencode) use the CLI without any `DOCKERCTL_*` variable.
+  The deployment publishes `base_url` (not secret) next to `token` and `ca.crt`.
 - Token: re-read per attempt from `token`, `<secrets_dir>/token`, or
   `/run/secrets/dockerctl/token`.
 - **CA**: `ca_file`, else `<secrets_dir>/ca.crt`, else `/run/secrets/dockerctl/ca.crt`.
@@ -316,7 +320,9 @@ Connection and trust:
 Retries and idempotency:
 - GETs are retried with backoff. **POST/DELETE are retried only with an
   `Idempotency-Key`**; every helper and CLI subcommand sends one (`--idempotency-key`
-  to pin it).
+  to pin it). Global CLI options are accepted before or after the subcommand
+  (`dockerctl exec c --idempotency-key k -- ls`); a subcommand's own option of
+  the same name wins (`exec --timeout-s` is the job timeout).
 - The daemon caches the first **2xx** response per (identity, key) for 600 s:
   - the same request replays it (`Idempotent-Replay: true`) without executing again
   - a different request with the same key, or one while the first is in flight,
@@ -334,6 +340,13 @@ pydantic-ai approval flow:
    call exactly once, with `Idempotency-Key = tool_call_id`.
 
 The agent can never approve.
+
+`DockerCtl(client, approval_mode="return")` (task 09) is for harnesses whose
+resume path answers no tool approvals (bob-the-agent's executor). A gated
+tool returns `{ok: false, needs_host_approval: true, intent_id, op,
+approve_command, next}` instead of deferring. After the host approval, the
+model calls the same tool again with `intent_id=<id>`, which redeems and
+replays it. The default `"defer"` keeps the flow above.
 
 ### L. Secrets hygiene
 
@@ -499,6 +512,13 @@ Configuration keys added in task 08:
 - `[networks] operable` must be a subset of `accept_from`. Anything else is
   now a boot error (exit 2), not a warning.
 
+Boot exit codes: 0 clean shutdown; 2 config/boot refusal (bad config,
+operable not a subset of accept_from, test-hook env, zero credentials);
+**6 listener bind failure** (task 09). An `OSError` binding a gateway
+listener (gateway IP not on any host interface, port in use) logs
+`boot_bind_failed {error, errno, hint}` on stderr. In a container the usual
+cause is missing `network_mode: host`; the hint says so.
+
 Boot guard against test hooks: `python -m dockerctl.dockerctl` refuses to start
 (exit 2, `boot_refused_test_env` on stderr) when any environment variable
 starting with `DOCKERCTL_FAKE_`, `DOCKERCTL_COMPOSE_` or `DOCKERCTL_CONTRACT_`
@@ -518,12 +538,37 @@ Membership is re-checked inside the executor seam right before acting.
 |---|---|
 | `GET /v1/containers` | `{containers: [{name, id, image, state, owned, network}]}`, in-scope only |
 | `GET /v1/containers/{name}` | `{name, id, image, state, health, networks, owned, compose_project, compose_service}` |
-| `POST /v1/containers` | sandbox: `{image, argv?, env?, workdir?, network?, name_suffix?}` → `201 {container: dockerctl-sbx-<suffix>, container_id, network}`. Created **and started** with the `[run]` limits, `--cap-drop ALL`, `no-new-privileges`, owner + `dockerctl.kind=sandbox` labels, and a network alias. There is no TTL; the agent removes it |
+| `POST /v1/containers` | sandbox: `{image, argv?, env?, workdir?, network?, name_suffix?, workspace?, workspace_readonly?}` → `201 {container: dockerctl-sbx-<suffix>, container_id, network}`. Created **and started** with the `[run]` limits, `--cap-drop ALL`, `no-new-privileges`, owner + `dockerctl.kind=sandbox` labels, and a network alias. There is no TTL; the agent removes it |
 | `POST /v1/containers/{name}/start` \| `stop` \| `restart` | supervised job → `202 {job_id, container, action}`. Non-owned targets are charged to the control rate bucket |
 | `DELETE /v1/containers/{name}` | owned → `200 {removed: true}`. A `[containers]` match → `403 confirm_required` (op `containers.delete`), then retry with `confirmation_token` |
 | `POST /v1/containers/{name}/recreate {image?}` | only for services of the pinned compose project; otherwise `403 not_compose_service`. Runs the compose pipeline (`up -d --no-deps --force-recreate <service>`) with the same model validation and digest/image gate as section I |
 | `POST /v1/self/restart` | restarts the **caller**, resolved from its peer IP (`403 self_target_required` otherwise). Returns `202 {job_id, container, restarting: true}`. `docker restart -t 10` runs about 1 s later, so the response is delivered first. The client then polls `/health`, absorbing the one 403 after recreate (section C) |
 | `POST /v1/self/update {image}` | section D |
+
+**Workspace mounts (task 09).** `POST /v1/containers` and `POST /v1/run` accept
+`workspace` (and `workspace_readonly`, default false). This lets an agent test
+its project in isolation. Config:
+
+    [sandbox]
+    workspace_root = /Volumes/KINGSTON 1TB EXT/Projects   ; host path
+    workspace_container_root = /app/projects              ; how agents see it
+
+- `workspace` is the agent's view of a project: absolute under
+  `workspace_container_root`, or relative to it.
+- The daemon maps it to the host path, then resolves symlinks (`realpath`).
+  The result must lie under `workspace_root` and must not be a forbidden path.
+- The project is bind-mounted at `/workspace`, which also becomes the default
+  workdir.
+
+| Case | Result |
+|---|---|
+| escapes (`..`, symlinks out, absolute paths elsewhere) | `403 scope_denied`, `fields.key=workspace` |
+| a missing directory | `400 invalid_argument` |
+| commas, newlines or NUL in the path | `400 invalid_argument` |
+| no `[sandbox]` section | the field is refused |
+
+The mount is read-write unless `workspace_readonly`. The container still runs
+with the `[run]` confinement (no capabilities, `no-new-privileges`, limits).
 
 ### Q. Runtime limits, streaming and restart recovery (task 06)
 
@@ -569,3 +614,128 @@ TTL epilogue, because that belonged to the previous daemon process. The
 container keeps running until it exits on its own and is then left in place
 (visible in `docker ps -a`); remove it on the host with `docker rm`.
 
+### R. Container deployment (task 09; macOS / Docker Desktop and Linux)
+
+The systemd design (section A) cannot run on Docker Desktop. There, the
+bridge gateways live in the Docker VM, not on the macOS host. The supported
+alternative is the packaged image run with `network_mode: host`: on Docker
+Desktop the "host" is the VM, which owns the gateways.
+
+Files: `packaging/container/{Dockerfile,compose.yaml,init.sh,deploy.sh,healthcheck.py}`.
+
+The image:
+- `python:3.13-slim` and `docker:cli`, both **pinned by digest**, with the docker
+  CLI and compose plugin copied in, plus `dockerctl/`
+- `/usr/local/bin/dockerctl-confirm`
+- `HEALTHCHECK`: the listener port is in LISTEN state
+- runs as root
+
+Install (host shell; state lives OUTSIDE any directory an agent can mount):
+
+    export DOCKERCTL_HOME=~/.dockerctl
+    export DOCKERCTL_AGENT_SECRETS=~/.dockerctl/agents/<agent>
+    export DOCKERCTL_ACCEPT_FROM=<agent-network>          # also the operable default
+    export DOCKERCTL_CONTAINERS='^<agent>(-(svc1|svc2))?$'
+    export DOCKERCTL_IMAGES="python node alpine ..."      # repos; explicit tags enforced
+    export DOCKERCTL_ARGV_PREFIXES="python3 pip pytest npm make git ..."
+    export DOCKERCTL_WORKSPACE_ROOT=<host projects dir> DOCKERCTL_WORKSPACE_VIEW=<agent view>
+    export DOCKERCTL_HOST_SHARE=<host projects dir>       # mounted ro so realpath works in-container
+    export DOCKERCTL_COMPOSE_DIR=<agent compose dir> DOCKERCTL_AGENT_SERVICE=<service>
+    packaging/container/deploy.sh init     # build image; CA, cert, token, ini, agent secrets
+    packaging/container/deploy.sh up       # docker compose up -d (restart unless-stopped)
+    packaging/container/deploy.sh status   # health + listeners
+
+What `init` does:
+- runs `init.sh` once inside the image, reusing `install.sh`'s functions
+  (`DOCKERCTL_INSTALL_LIB=1`)
+- resolves the gateways and provisions the CA, server cert and token
+- renders `etc/dockerctl.ini` (once; `DOCKERCTL_FORCE_CONFIG=1` re-renders)
+- writes `token`, `ca.crt` and `base_url` to the agent secrets dir
+
+Day-2:
+- **approve** with `deploy.sh approve <intent_id>` (`docker exec dockerctl
+  dockerctl-confirm approve`); `reject` and `list` work the same way
+- **logs** with `deploy.sh logs`
+- **rotate** the token: `docker exec dockerctl` + section B, or re-run `init`
+  with a fresh secrets dir
+- **upgrade**: `git pull`, then `deploy.sh init && deploy.sh up`; config and
+  state are kept
+- **uninstall**: `deploy.sh down`, `docker rmi dockerctl:<v>`, remove `$DOCKERCTL_HOME`
+
+Security trade-offs (accepted, documented):
+- The container mounts `/var/run/docker.sock`, so it is root-equivalent on the
+  engine. Running it as root adds nothing beyond that, and Docker Desktop's
+  socket is `root:root`.
+- It must never join an agent network. `network_mode: host` with per-gateway
+  listeners keeps the section A network gate unchanged (a pre-auth
+  `source_network_denied` for non-members).
+- Agents get only the secrets dir (read-only). The CA key, the config and the
+  intent store stay under `$DOCKERCTL_HOME`.
+- The daemon runs from the built image, never from a source tree an agent can
+  write.
+
+Verified: `E2E_DAEMON=image bash tests/e2e/run_e2e.sh` (56/56) and
+`tests/integration/run_integration.sh` (11/11) both run this image
+(docs/review/TEST-REPORT.md section 13).
+
+### S. Integrating a harness (bob-the-agent example; task 09)
+
+One integration serves every agent in the harness: the pydantic-ai executor,
+Hermes, and the opencode CLI it delegates to. It needs **read-only mounts in
+the agent's compose service and no image rebuild**, except for the optional
+executor capability:
+
+    volumes:
+      - ${DOCKERCTL_SECRETS_DIR:-${HOME}/.dockerctl/agents/bob-the-agent}:/run/secrets/dockerctl:ro
+      - ${DOCKERCTL_REPO:-../harness-docker-controller}/client:/opt/dockerctl/client:ro
+      - ${DOCKERCTL_REPO:-../harness-docker-controller}/skills/dockerctl:/app/skills/dockerctl:ro
+      - ${DOCKERCTL_REPO:-../harness-docker-controller}/skills/dockerctl:/opt/data/opencode/config/opencode/skills/dockerctl:ro
+    environment:
+      BOB_HARNESS_DOCKERCTL_ENABLED: ${BOB_HARNESS_DOCKERCTL_ENABLED:-true}
+
+- **Config is env-free.** The child environments in bob are allowlisted, so the
+  CLI reads `base_url`, `token` and `ca.crt` from `/run/secrets/dockerctl`.
+- **The CLI** is `/opt/dockerctl/client/dockerctl`. It is stdlib-only and works
+  with any `python3`.
+- **The skill** is `skills/dockerctl/SKILL.md` (a single source):
+  - bob's `bootstrap.sh` copies `/app/skills/*` into both Hermes profiles and
+    the bob-harness skills dir
+  - opencode reads `$XDG_CONFIG_HOME/opencode/skills/*/SKILL.md`
+    (`opencode debug skill` lists `dockerctl`)
+- **The pydantic-ai executor** gets the `harness.dockerctl` config group (bob
+  repo, branch `custom-harness-poc`):
+  - `assemble_capabilities` appends `DockerCtl(DockerCtlClient(None,
+    secrets_dir=...), approval_mode="return")`
+  - it imports from `client_dir` and is fail-soft: a missing mount means a
+    warning and no capability
+  - it uses `return` mode because bob's resume path answers no tool approvals
+- **Typical agent flow (the skill's recipe):**
+  1. `sandbox-create python:3.13-slim --workspace /app/projects/<proj>`
+  2. `exec ... -- pip install ...`
+  3. `exec ... -- python3 -m pytest -q`, then `exec-stream <job_id>`
+  4. `container-delete`
+
+  Or run it all at once with `run ... --workspace ... -- python3 -m pytest -q`.
+- **Self-restart:** `dockerctl self-restart` restarts the caller; bob comes
+  back healthy.
+
+Why compose-driven ops on bob (`self-update`, `recreate`, `compose up`) are
+refused (`403 scope_denied`, the offending key in `fields`): bob's compose
+model fails the section I
+rules:
+- published ports (`127.0.0.1:8181`, searxng)
+- `:latest` images
+- a non-external default network
+- binds outside `bind_allow` (the whole projects dir, rw)
+
+Enabling them takes changes on the bob side (not made here):
+- an external `bob-the-agent-network`
+- pinned image tags
+- the published ports moved to a separate, non-managed compose file
+- `[compose] bind_allow` covering the agent's volumes
+
+Restart, sandboxes, run, exec and logs don't depend on compose and work today.
+
+Proof: docs/review/integration/30-bob-live.log (CLI inside bob as `hermes`
+with an empty environment, self-restart) and 31-opencode-scenario.log
+(opencode implements a task and tests it in an isolated sandbox via the skill).

@@ -322,3 +322,45 @@ E2E:
 - `run_e2e.sh` no longer deletes the systemd proof log.
 
 Docs: RUNBOOK §K, OVERVIEW, `examples/client_examples.sh`, new `examples/pydantic_ai_agent.py`.
+
+## Task 09: container deployment, integration tests, harness integration (RV-27, RV-28), 2026-12-15
+
+- **Boot:**
+  - an `OSError` binding a gateway listener → `boot_bind_failed` on stderr and **exit 6** (`dockerctl/dockerctl.py`)
+- **Workspace mounts:**
+  - `[sandbox] workspace_root`/`workspace_container_root` (`config.py`)
+  - `POST /v1/containers` and `/v1/run` accept `workspace` and `workspace_readonly`
+  - the path is realpath-confined to the root and checked against forbidden paths
+  - mounted at `/workspace`, which is also the default workdir (`api.py`, `api_containers.py`, `executor.py` `--mount`)
+- **Client:**
+  - `base_url` is optional: falls back to `<secrets_dir>/base_url` or `/run/secrets/dockerctl/base_url` (env-free)
+  - `run`/`sandbox_create` accept `workspace`
+- **CLI:**
+  - argv is `nargs="*"`, so options before `--` parse
+  - global options are accepted after the subcommand (default `SUPPRESS`; a subcommand's own flag wins)
+  - `--base-url` is optional
+- **Adapter:**
+  - `DockerCtl(approval_mode="return")`: gated tools return `needs_host_approval` plus `approve_command`
+  - redeem/replay via `intent_id`
+  - workspace params added
+- **Packaging** (`packaging/container/`):
+  - `Dockerfile` (digest-pinned `python:3.13-slim` + `docker:cli`, `dockerctl-confirm`, HEALTHCHECK)
+  - `compose.yaml` (host network, docker.sock, state/etc mounts)
+  - `init.sh` (reuses the `install.sh` functions; renders the ini; publishes token/ca.crt/base_url)
+  - `deploy.sh` (init/up/down/status/logs/approve/reject/list)
+  - `healthcheck.py`
+- **E2E:** `E2E_DAEMON=image` runs the whole suite against the packaged image.
+- **Integration:**
+  - `tests/integration/` is a real suite (11 tests, 8 modules, `itlib.py`), skipped unless `DOCKERCTL_INTEGRATION=1`
+  - `run_integration.sh` uses a throwaway runner and writes transcripts plus a cleanup proof
+  - placeholders removed
+- **Skill:** `skills/dockerctl/SKILL.md` rewritten for harness agents (env-free CLI, isolated-test recipe, rules, approvals, self-restart).
+- **bob-the-agent** (separate repo, branch `custom-harness-poc`, local commits only):
+  - compose mounts for secrets/client/skill (Hermes, bob-harness, opencode)
+  - the `harness.dockerctl` executor capability (off by default, enabled in compose, fail-soft)
+  - contract test updated to 11 `BOB_HARNESS_` keys
+- **Docs:**
+  - RUNBOOK §K (base_url, CLI options, return mode), §O (exit codes), §P (workspace mounts)
+  - new §R (container deployment) and §S (harness integration)
+  - OVERVIEW
+  - TEST-REPORT §13

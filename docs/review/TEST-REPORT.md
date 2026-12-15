@@ -359,3 +359,59 @@ Real Docker e2e: **56/56 PASS**.
 | 03 | 21 Python client methods + 21 CLI subcommands exercised from the harness (expected refusals included) |
 | 03 idempotency | same key → same `job_id`, `Idempotent-Replay: true`, one job; different argv → 409 `idempotency_conflict`; no CA → `no_ca` with 0 requests |
 | 03b | pydantic-ai inside the harness: `remove_container(dctl-e2e-victim)` → `DeferredToolRequests` (intent + approve command); host `dockerctl-confirm approve`; resume → victim destroyed **exactly once**; the agent removed its own sandbox without approval |
+
+## 13. Task 09: container deployment, real integration tests, bob-the-agent integration (2026-12-15)
+
+**RED:**
+- `E2E_DAEMON=image bash tests/e2e/run_e2e.sh` failed before the image and Dockerfile existed.
+- Unit RED commit `de58cc1`:
+  - bind failure exits with a traceback instead of code 6
+  - no `[sandbox]` / workspace mounts
+  - the client requires `base_url`
+  - no `approval_mode="return"`
+- The CLI REMAINDER bug (options before `--` were swallowed) was found while validating the skill recipe.
+- RED commit `896cde4`: global options after the subcommand were rejected. Found in the live bob run.
+
+**GREEN** (throwaway `python:3.13-slim`):
+
+| Run | Result |
+|---|---|
+| `pytest tests` | 504 passed, 12 skipped (11 integration tests skipped by default) |
+| `pytest tests` with `pydantic-ai-slim==2.81.0` | 509 passed, 11 skipped |
+| adapter on bob's pin | pydantic-ai 2.73.0 verified |
+| `docker` calls in the default suite | 0 |
+
+**Packaged image e2e** (`E2E_DAEMON=image`): **56/56 PASS**. Listener `["172.21.0.1"]`, `test_seams false`.
+
+**Integration suite** (`tests/integration/run_integration.sh`; real Docker against the packaged image; daemon bound only to the `dctl-it-net` gateway): **11/11 PASS**. Evidence in `docs/review/integration/10-integration-run.log`.
+
+| Test | Evidence |
+|---|---|
+| 01 compose up/down | 403 `confirm_required` → host approve → redeem 201 → 202, job exit 0; service running; down removes it |
+| 02 self-update rollback | `:bad` → `update-started` then `rollback`; the container runs `:last-good` (same image id as v1), healthy; the job exits 1 |
+| 03 watchdog ×2 | recreate to the last-good tag; missing image → `no_last_good_image`, container untouched, incident `action:"none"` |
+| 04 `/v1/run` | marker in stdout, exit 0, container gone afterwards |
+| 05 logs tail | `tail=3` returns the latest 3 lines, which move forward over time |
+| 06 load ×2 | 10 concurrent exec starts → `[202, 202, 429×8]` (`rate_limited`); streams above `max_streams=2` → 429 `too_many_streams` |
+| 07 reconcile | after `docker restart`: `reconcile_completed {"adopted": 1, "reaped": 1}`; run kept, orphan reaped |
+| 08 workspace ×2 | sandbox mounted at `/workspace` runs the project tests (exit 0); 4 escape forms → 403 `scope_denied` |
+
+- Cleanup proof (`99-cleanup.log`): no `dctl-it-*`/`dockerctl-run-*`/`dockerctl-sbx-*` containers, networks, images or volumes left.
+- Default-skip proof (`20-default-skip-proof.log`): `11 skipped`.
+
+**Persistent bob-the-agent integration:**
+- The daemon runs as the packaged container `dockerctl` (host network) on `172.20.0.1:8443` (the `bob-the-agent-network` gateway).
+- The bob repo has local commits on `custom-harness-poc` (not pushed): `9afc273` RED, `d031a4b` GREEN.
+- Bob test results:
+
+  | Suite | Result |
+  |---|---|
+  | bob-harness pytest | 1236 passed; 3 failures that are pre-existing and identical on the baseline (stale doc anchors, a timing test) |
+  | jest | 219 passed |
+
+| Proof | Result |
+|---|---|
+| 30-bob-live.log (inside bob as `hermes`, empty env) | `health` 200; `containers`; `sandbox-create --workspace` 201; `pip install` exit 0; **pytest `3 passed`**; logs; `sh` refused (`argv_not_allowed`); `container-delete` 200; `run --workspace` → `add 42`, exit 0, auto-removed; `..` escape → 403 `scope_denied`; executor `DockerCtl` (approval_mode `return`) health 200 |
+| self-restart | `StartedAt` 21:44:17 → 21:58:10, healthy, client works again |
+| skill fan-out | `/app/skills`, both Hermes profiles, bob-harness skills, opencode (`opencode debug skill` lists `dockerctl`) |
+| 31-opencode-scenario.log | **the target scenario**: `opencode run` inside bob implements `slugify`, then uses the dockerctl skill to create a `python:3.13-slim` sandbox with the project mounted, installs pytest, runs **`3 passed`**, and deletes the sandbox; the host audit records each call from `172.20.0.5` |

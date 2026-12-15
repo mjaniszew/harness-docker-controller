@@ -1,8 +1,10 @@
 # harness-docker-controller
 
 Host-side hardened control surface for a Docker agent harness. One daemon
-runs on the host (systemd unit `dockerctl`); agent containers reach it only
-over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
+runs on the host, either as the systemd unit `dockerctl` (Linux, RUNBOOK A) or
+as the packaged container `dockerctl` (`network_mode: host`, Docker Desktop and
+Linux, RUNBOOK R). Agent containers reach it only over HTTPS
+`https://GATEWAY-HOST:8443` through per-gateway listeners.
 
 ## What the daemon does
 
@@ -26,8 +28,13 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
 - **Agent-side surfaces** (task 04): stdlib client, CLI and Hermes cover
   every route (dockerctl/routes.py); CA fail-closed; Idempotency-Key replay
   on the daemon; optional pydantic-ai `DockerCtl` capability mapping the
-  confirm gate onto deferred approvals; `skills/dockerctl/SKILL.md`.
-  RUNBOOK section K.
+  confirm gate onto deferred approvals (or `approval_mode="return"`);
+  `skills/dockerctl/SKILL.md`; env-free config from the secrets dir
+  (`base_url`, `token`, `ca.crt`). RUNBOOK section K; harness integration
+  (bob-the-agent: executor, Hermes, opencode) in section S.
+- **Workspace mounts** (task 09): sandboxes and runs can mount the agent's
+  project (confined to `[sandbox] workspace_root`) at `/workspace` to test
+  code in isolation. RUNBOOK section P.
 - **Container lifecycle + self routes** (task 03): list/inspect, sandbox
   create (`dockerctl-sbx-*`), start/stop/restart, delete (confirm-gated for
   configured containers), compose-service recreate, `POST /v1/self/restart`
@@ -57,7 +64,8 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
                   self-contained; safe to copy into an agent image)
     hermes/       thin Hermes tool wrapper (one function per route, no policy)
     skills/       dockerctl/SKILL.md for pydantic-ai-harness Skills
-    packaging/    systemd unit template + dockerctl-watchdog.sh
+    packaging/    systemd unit template + dockerctl-watchdog.sh;
+                  container/ packaged image + compose + init/deploy (RUNBOOK R)
     config/       example configuration (dockerctl.example.ini)
     tests/        test tiers (all hermetic unless marked):
                   unit/      in-process, no network, no docker
@@ -67,7 +75,9 @@ over HTTPS `https://GATEWAY-HOST:8443` through per-gateway listeners.
                              until the owning task fixes it)
                   e2e/       real Docker end-to-end (run_e2e.sh; not
                              collected by pytest)
-                  integration/ host skeletons (skipped)
+                  integration/ real Docker vs the packaged image
+                             (run_integration.sh; skipped unless
+                             DOCKERCTL_INTEGRATION=1)
                   conftest.py fails any real docker spawn unless the test
                   is marked integration/e2e
     docs/         this documentation (RUNBOOK.md is the operator deliverable)
