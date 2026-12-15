@@ -6,13 +6,8 @@ identity across rotation (token -> token.grace + new token).
 
 import pytest
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-24: identity not stable across token rotation -> docs/tasks/01-confirm-gate-hardening.md",
-)
 
 
-@XF
 def test_rotated_token_keeps_identity(tmp_path):
     from dockerctl.auth import CredentialStore
 
@@ -25,3 +20,20 @@ def test_rotated_token_keeps_identity(tmp_path):
     store.reload()
     after = store.authenticate(new)
     assert before is not None and after == before, (before, after)
+
+
+def test_job_owned_by_old_token_readable_after_rotation(tmp_path):
+    from dockerctl.auth import CredentialStore
+    from _rv_helpers import make_api
+
+    old, new = "c" * 64, "d" * 64
+    tokens = tmp_path / "tokens"
+    tokens.mkdir()
+    (tokens / "token").write_text(old + "\n")
+    creds = CredentialStore([], None, str(tokens))
+    api = make_api(tmp_path)
+    api._register_job("job-1", "exec", "running", "bob-the-agent", creds.authenticate(old))
+    (tokens / "token.grace").write_text(old + "\n")
+    (tokens / "token").write_text(new + "\n")
+    creds.reload()
+    assert api._owned_job(creds.authenticate(new), "job-1") is not None

@@ -8,10 +8,6 @@ import pytest
 
 from _rv_helpers import CLEAN_COMPOSE, call, ctx, err_code, make_api
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-01: agent can self-approve via /v1/confirm -> docs/tasks/01-confirm-gate-hardening.md",
-)
 
 
 def _pending_down_intent(api):
@@ -20,7 +16,6 @@ def _pending_down_intent(api):
     return body["error"]["fields"]["intent_id"]
 
 
-@XF
 def test_agent_cannot_approve_its_own_intent(tmp_path):
     (tmp_path / "compose.yaml").write_text(CLEAN_COMPOSE)
     api = make_api(tmp_path)
@@ -29,7 +24,6 @@ def test_agent_cannot_approve_its_own_intent(tmp_path):
     assert status == 403, "agent self-approval accepted: %s %r" % (status, body)
 
 
-@XF
 def test_self_approval_never_yields_a_token(tmp_path):
     (tmp_path / "compose.yaml").write_text(CLEAN_COMPOSE)
     api = make_api(tmp_path)
@@ -37,3 +31,23 @@ def test_self_approval_never_yields_a_token(tmp_path):
     call(api, ctx("/v1/confirm", body={"approve": intent_id}))
     status, body, _ = call(api, ctx("/v1/confirm", body={"intent_id": intent_id}))
     assert status == 403, "token issued after agent self-approval: %s %r" % (status, body)
+
+
+def test_approve_attempt_is_refused_with_dedicated_code_and_intent_stays_pending(tmp_path):
+    (tmp_path / "compose.yaml").write_text(CLEAN_COMPOSE)
+    api = make_api(tmp_path)
+    intent_id = _pending_down_intent(api)
+    status, body, _ = call(api, ctx("/v1/confirm", body={"approve": intent_id}))
+    assert status == 403 and err_code(body) == "approval_not_allowed", body
+    eff = api._gate_store().get_intent(intent_id)
+    assert eff is not None and not eff.get("approved"), eff
+
+
+def test_compose_down_without_host_approval_keeps_requiring_confirmation(tmp_path):
+    (tmp_path / "compose.yaml").write_text(CLEAN_COMPOSE)
+    api = make_api(tmp_path)
+    intent_id = _pending_down_intent(api)
+    call(api, ctx("/v1/confirm", body={"approve": intent_id}))
+    status, body, _ = call(api, ctx("/v1/compose", body={"action": "down"}))
+    assert status == 403 and err_code(body) == "confirm_required", body
+    assert api._rv_sup.calls == [], "compose spawned without host approval"

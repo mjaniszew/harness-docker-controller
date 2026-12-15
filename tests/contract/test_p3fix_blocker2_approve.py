@@ -1,4 +1,9 @@
-"""P3-fix RED-FIRST tests for BLOCKER 2: the shipped host-side approve
+"""Task 01 (RV-01) SUPERSEDES the P3-fix blocker-2 binding below: approval
+over HTTP is now REFUSED (403 approval_not_allowed) on every listener --
+the host-side dockerctl-confirm helper writes approvals straight into the
+IntentStore. The tests were intentionally inverted; the history follows.
+
+P3-fix RED-FIRST tests for BLOCKER 2: the shipped host-side approve
 channel can never complete approval end-to-end.
 
 Review evidence: confirm_helper.approve (repo root confirm_helper.py:60-84)
@@ -57,72 +62,52 @@ def _post_confirm(cdc, body, token=None):
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def test_blocker2_helper_approve_body_accepted_over_http(cdc):
-    """RED: the helper's step-3 body {"approve": <id>} POSTed to
-    /v1/confirm must mark the intent approved (200). On HEAD the body
-    falls into the step-1 branch -> 400 invalid_argument."""
-    # 1. intent (step 1)
+def test_http_approve_body_refused_intent_stays_pending(cdc):
+    """RV-01: the {"approve": id} body over HTTP is refused (403
+    approval_not_allowed) and never marks the intent approved."""
     status, body = _post_confirm(
         cdc, {"op": "compose.down", "payload": {"action": "down"}}
     )
     assert status == 202, body
     intent_id = body["intent_id"]
-    # 2. token issue BEFORE approval must stay refused (403)
-    status, body = _post_confirm(cdc, {"intent_id": intent_id})
-    assert status == 403
-    assert body["error"]["code"] == "confirm_expired"
-    # 3. THE HELPER BODY: {"approve": intent_id}
     status, body = _post_confirm(cdc, {"approve": intent_id})
-    assert status == 200, "helper approve body rejected: %s %s" % (status, body)
-    # 4. the approval must be visible to the daemon-side store fold
-    rec = cdc._gate.get_intent(intent_id)
-    eff = cdc._gate._intent_effective(intent_id, time.monotonic())
-    assert eff is not None and eff.get("approved") is True, eff
-    # 5. token issue now succeeds -> 201, token usable on the gated op
+    assert status == 403 and body["error"]["code"] == "approval_not_allowed", body
+    eff = cdc._gate.get_intent(intent_id)
+    assert eff is not None and not eff.get("approved"), eff
     status, body = _post_confirm(cdc, {"intent_id": intent_id})
-    assert status == 201, body
-    token = body["confirmation_token"]
-    status, body = cdc.client.request(
-        "POST", "/v1/compose", token=cdc.token,
-        body=json.dumps({"action": "down", "confirmation_token": token}),
-    )
-    assert status == 202, body
+    assert status == 403 and body["error"]["code"] == "confirm_expired", body
 
 
-def test_blocker2_approve_unknown_intent_refused(cdc):
-    """The helper body on an unknown intent -> 403 confirm_expired
-    (never a crash, never an ok)."""
+def test_http_approve_unknown_intent_refused(cdc):
+    """Unknown intent ids get the same refusal (no oracle)."""
     status, body = _post_confirm(cdc, {"approve": "int-unknown-000"})
     assert status == 403
-    assert body["error"]["code"] == "confirm_expired"
+    assert body["error"]["code"] == "approval_not_allowed"
 
 
-def test_blocker2_full_gate_via_helper_body_only(cdc):
-    """Rows 9/14 end-to-end WITHOUT any in-process approve: the whole
-    intent -> approve -> token -> execute -> single-use chain runs over
-    HTTP with the {"approve": id} body as the ONLY approval channel."""
+def test_full_gate_with_host_side_store_approval(cdc):
+    """intent -> host-side store approval -> token -> execute -> single
+    use, with approval ONLY through the host-side store path."""
     status, body = _post_confirm(
         cdc, {"op": "compose.down", "payload": {"action": "down"}}
     )
     intent_id = body["intent_id"]
-    # unapproved: /v1/compose still demands the token
     status, body = cdc.client.request(
         "POST", "/v1/compose", token=cdc.token,
         body=json.dumps({"action": "down"}),
     )
     assert status == 403 and body["error"]["code"] == "confirm_required"
-    # approve via the helper body
-    status, _body = _post_confirm(cdc, {"approve": intent_id})
-    assert status == 200
+    assert cdc.approve_intent(intent_id) == 200
     status, body = _post_confirm(cdc, {"intent_id": intent_id})
-    assert status == 201
+    assert status == 201, body
     token = body["confirmation_token"]
-    # gated op executes; second use of the token is refused
+    status, body = _post_confirm(cdc, {"intent_id": intent_id})
+    assert status == 403, "second token issued for one approval"
     status, body = cdc.client.request(
         "POST", "/v1/compose", token=cdc.token,
         body=json.dumps({"action": "down", "confirmation_token": token}),
     )
-    assert status == 202
+    assert status == 202, body
     status, body = cdc.client.request(
         "POST", "/v1/compose", token=cdc.token,
         body=json.dumps({"action": "down", "confirmation_token": token}),

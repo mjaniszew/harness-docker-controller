@@ -223,5 +223,5 @@ class ComposeHandle:
     def approve_intent(self, intent_id):
         """The dockerctl-confirm approve path: writes the approval into the
         daemon-side gate store through the helper's daemon channel."""
-        self._gate.approve(intent_id, now=time.monotonic())
+        self._gate.approve(intent_id)
         return 200

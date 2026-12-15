@@ -9,10 +9,6 @@ import urllib.request
 
 import pytest
 
-XF = pytest.mark.xfail(
-    strict=True,
-    reason="RV-07: host approve CLI cannot reach/authenticate daemon -> docs/tasks/01-confirm-gate-hardening.md",
-)
 
 
 @pytest.fixture
@@ -37,7 +33,6 @@ def setup(tmp_path, monkeypatch):
     return confirm_helper, store, intent["intent_id"], str(ini), calls
 
 
-@XF
 def test_approve_writes_store_without_network(setup):
     helper, store, intent_id, ini, calls = setup
     ok, detail = helper.approve(intent_id, config_path=ini)
@@ -46,7 +41,6 @@ def test_approve_writes_store_without_network(setup):
     assert store.issue_token(intent_id) is not None, "intent not approved in the store"
 
 
-@XF
 def test_reject_action_is_supported(setup, capsys):
     helper, store, intent_id, ini, _calls = setup
     try:
@@ -56,7 +50,6 @@ def test_reject_action_is_supported(setup, capsys):
     assert rc == 0, capsys.readouterr().err
 
 
-@XF
 def test_stderr_messages_use_real_newlines(setup, capsys):
     helper, _store, intent_id, ini, _calls = setup
     try:
@@ -65,3 +58,37 @@ def test_stderr_messages_use_real_newlines(setup, capsys):
         pass
     err = capsys.readouterr().err
     assert "\\n" not in err, "literal backslash-n in helper output: %r" % err
+
+
+def test_reject_blocks_token_issue(setup):
+    helper, store, intent_id, ini, _calls = setup
+    assert helper.main(["reject", intent_id, "--config", ini]) == 0
+    assert store.issue_token(intent_id) is None
+    # a rejected intent can no longer be approved either
+    assert helper.main(["approve", intent_id, "--config", ini]) == 2
+
+
+def test_list_shows_pending_intent_with_payload(setup, capsys):
+    helper, _store, intent_id, ini, _calls = setup
+    assert helper.main(["list", "--config", ini]) == 0
+    out = capsys.readouterr().out
+    assert intent_id in out and "compose.down" in out and '"action"' in out, out
+
+
+def test_state_dir_flag_overrides_config(tmp_path, monkeypatch):
+    import confirm_helper
+    from dockerctl.gate import IntentStore
+
+    other = tmp_path / "other-state"
+    store = IntentStore(str(other / "confirm"))
+    intent_id = store.create_intent("compose.down", {"action": "down"})["intent_id"]
+    ini = tmp_path / "x.ini"
+    ini.write_text("[server]\nstate_dir = %s\n" % (tmp_path / "wrong"))
+    rc = confirm_helper.main(["approve", intent_id, "--config", str(ini), "--state-dir", str(other)])
+    assert rc == 0
+    assert store.issue_token(intent_id) is not None
+
+
+def test_unknown_intent_approve_exits_2(setup):
+    helper, _store, _intent_id, ini, _calls = setup
+    assert helper.main(["approve", "int-nope", "--config", ini]) == 2

@@ -28,7 +28,7 @@ def test_auth_union_accepts_any_source(tmp_path):
 
     assert store.authenticate("cfgkey1") == "config:" + sha("cfgkey1")
     assert store.authenticate("filekey2") == "file:" + sha("filekey2")
-    assert store.authenticate("dirkey") == "dir:token:" + sha("dirkey")
+    assert store.authenticate("dirkey") == "dir:tokens"
     assert store.authenticate("filekey1") == "file:" + sha("filekey1")
     assert store.count() == 4
 
@@ -45,7 +45,7 @@ def test_auth_union_accepts_any_source(tmp_path):
 
     assert store_b.authenticate("dup1") == "config:" + sha("dup1")
     assert store_b.authenticate("dup2") == "file:" + sha("dup2")
-    assert store_b.authenticate("dirkey") == "dir:token:" + sha("dirkey")
+    assert store_b.authenticate("dirkey") == "dir:tokens"
     assert store_b.count() == 3
 
 
@@ -61,7 +61,7 @@ def test_token_auth_grace_directory(tmp_path):
     store = CredentialStore([], None, str(token_dir))
     store.reload()
 
-    assert store.authenticate("tokB") == "dir:token.grace:" + sha("tokB")
+    assert store.authenticate("tokB") == "dir:tokens"
     assert store.authenticate("tokC") is None
     assert store.count() == 2
 
@@ -69,7 +69,7 @@ def test_token_auth_grace_directory(tmp_path):
     store.reload()
 
     assert store.authenticate("tokB") is None
-    assert store.authenticate("tokA") == "dir:token:" + sha("tokA")
+    assert store.authenticate("tokA") == "dir:tokens"
     assert store.count() == 1
 
 
