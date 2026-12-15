@@ -1,0 +1,92 @@
+# scenario 06a run from container dctl-e2e-harness at 2026-12-15T10:48:13Z
+
+========================================================================
+== 06a POST /v1/run ephemeral dctl-e2e-alpine:1 echo run-marker-e2e ttl_s=12
+== at 2026-12-15T10:48:13Z
+========================================================================
+> POST https://172.21.0.1:18443/v1/run
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"image": "dctl-e2e-alpine:1", "argv": ["echo", "run-marker-e2e"], "ttl_s": 12}
+< 202  (Content-Type: application/json)
+< {
+<   "container_id": "69c6c821e15a3deada9f70dbe84097a691a0bdb7a4009e7c2431659d54d6b3f9",
+<   "job_id": "e8f7810f7f6a442c82cf7f6f1441fbc4"
+< }
+-- job status 2s after create:
+> GET https://172.21.0.1:18443/v1/exec/e8f7810f7f6a442c82cf7f6f1441fbc4
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "e8f7810f7f6a442c82cf7f6f1441fbc4",
+<   "kind": "run",
+<   "state": "exited",
+<   "exit_code": 0,
+<   "created_at": "2026-12-15T10:48:13.948680+00:00",
+<   "duration_ms": null,
+<   "bytes_out": 0,
+<   "bytes_err": 0,
+<   "buffers_lost": false
+< }
+> GET https://172.21.0.1:18443/v1/jobs
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "jobs": []
+< }
+
+RESULT 06a: PASS -- run accepted status=202 body={'container_id': '69c6c821e15a3deada9f70dbe84097a691a0bdb7a4009e7c2431659d54d6b3f9', 'job_id': 'e8f7810f7f6a442c82cf7f6f1441fbc4'}
+
+# HOST EVIDENCE ~5s after POST /v1/run (ttl_s=12), job=e8f7810f7f6a442c82cf7f6f1441fbc4 cid=69c6c821e15a
+$ docker ps -a --filter label=dockerctl.job_id=e8f7810f7f6a442c82cf7f6f1441fbc4
+CONTAINER ID   NAMES     IMAGE     COMMAND   STATUS
+$ docker inspect -f 'status={{.State.Status}} started_at={{.State.StartedAt}} exit={{.State.ExitCode}}' 69c6c821e15a
+
+error: no such object: 69c6c821e15a3deada9f70dbe84097a691a0bdb7a4009e7c2431659d54d6b3f9
+$ docker logs 69c6c821e15a
+Error response from daemon: No such container: 69c6c821e15a3deada9f70dbe84097a691a0bdb7a4009e7c2431659d54d6b3f9
+(end of docker logs)
+# scenario 06b run from container dctl-e2e-harness at 2026-12-15T10:48:31Z
+
+========================================================================
+== 06b /v1/run job state after the TTL elapsed
+== at 2026-12-15T10:48:31Z
+========================================================================
+> GET https://172.21.0.1:18443/v1/exec/e8f7810f7f6a442c82cf7f6f1441fbc4
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "e8f7810f7f6a442c82cf7f6f1441fbc4",
+<   "kind": "run",
+<   "state": "exited",
+<   "exit_code": 0,
+<   "created_at": "2026-12-15T10:48:13.948680+00:00",
+<   "duration_ms": null,
+<   "bytes_out": 0,
+<   "bytes_err": 0,
+<   "buffers_lost": false
+< }
+> GET https://172.21.0.1:18443/v1/exec/e8f7810f7f6a442c82cf7f6f1441fbc4/stream
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/x-ndjson)
+< {"exit_code":0,"duration_ms":0}
+> GET https://172.21.0.1:18443/v1/jobs
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "jobs": []
+< }
+
+OBSERVATION 06: job state after ttl = 'exited', exit_code=0, stream has marker=False
+
+# HOST EVIDENCE after TTL
+$ docker ps -a --filter label=dockerctl.job_id=e8f7810f7f6a442c82cf7f6f1441fbc4
+CONTAINER ID   NAMES     STATUS
+$ docker ps -a --filter name=dockerctl-run-
+CONTAINER ID   NAMES     STATUS
+
+# HOST EVIDENCE: docker events (type=container, label dockerctl.owner=dockerctl) during scenario 06
+# format: <time-ns> <action> name=<name> job=<dockerctl.job_id>
+1797331693991904344 create name=dockerctl-run-e8f7810f job=e8f7810f7f6a442c82cf7f6f1441fbc4
+1797331694058939219 destroy name=dockerctl-run-e8f7810f job=e8f7810f7f6a442c82cf7f6f1441fbc4
+
+HOST RESULT 06: BUG-CONFIRMED -- container created but NEVER started (events: create destroy ); API still reported state=exited exit_code=0 and no output

@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""E2E scenario driver for dockerctl. Runs INSIDE the harness container
+(or the out-of-network container for scenario 10). Stdlib only.
+
+Usage: python scenarios.py <scenario-name>
+
+Environment:
+  E2E_BASE_URL   https://<gateway-ip>:<port>
+  E2E_CA         CA bundle path      (default /run/secrets/dockerctl/ca.crt)
+  E2E_TOKEN_FILE bearer token path   (default /run/secrets/dockerctl/token)
+  E2E_SHARED     writable dir shared with the host orchestrator (job ids etc.)
+  E2E_TARGET     sibling target container name
+  E2E_OUTSIDER   out-of-network container name (matches [containers] regex)
+
+Every request is printed as: request line, redacted auth header, body,
+response status and response body. The token is redacted to 6 chars.
+"""
+
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("E2E_BASE_URL", "").rstrip("/")
+CA = os.environ.get("E2E_CA", "/run/secrets/dockerctl/ca.crt")
+TOKEN_FILE = os.environ.get("E2E_TOKEN_FILE", "/run/secrets/dockerctl/token")
+SHARED = os.environ.get("E2E_SHARED", "/e2e-shared")
+TARGET = os.environ.get("E2E_TARGET", "dctl-e2e-target")
+OUTSIDER = os.environ.get("E2E_OUTSIDER", "dctl-e2e-outsider")
+RUN_IMAGE = os.environ.get("E2E_RUN_IMAGE", "dctl-e2e-alpine:1")
+
+
+def token():
+    with open(TOKEN_FILE, "r", encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def redact(tok):
+    if tok is None:
+        return "<none>"
+    return tok[:6] + "...(redacted, len=%d)" % len(tok)
+
+
+def out(line=""):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def header(title):
+    out("")
+    out("=" * 72)
+    out("== " + title)
+    out("== at " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    out("=" * 72)
+
+
+def _ctx():
+    return ssl.create_default_context(cafile=CA)
+
+
+def req(method, path, body=None, tok="DEFAULT", timeout=30, quiet=False):
+    """One raw request; returns (status, parsed_body_or_text). Never retries."""
+    if tok == "DEFAULT":
+        tok = token()
+    url = BASE + path
+    r = urllib.request.Request(url, method=method)
+    if tok is not None:
+        r.add_header("Authorization", "Bearer " + tok)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        r.add_header("Content-Type", "application/json")
+    if not quiet:
+        out("> %s %s" % (method, url))
+        out(">   Authorization: Bearer %s" % redact(tok))
+        if body is not None:
+            out(">   body: %s" % json.dumps(body))
+    status = None
+    text = ""
+    ctype = ""
+    try:
+        with urllib.request.urlopen(r, data=data, timeout=timeout, context=_ctx()) as resp:
+            status = resp.status
+            text = resp.read().decode("utf-8", "replace")
+            ctype = resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        text = exc.read().decode("utf-8", "replace")
+        ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+    except Exception as exc:  # connection-level failure: record it
+        if not quiet:
+            out("< CONNECTION ERROR: %r" % (exc,))
+        return None, repr(exc)
+    parsed = text
+    if "json" in ctype and "ndjson" not in ctype:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            pass
+    if not quiet:
+        out("< %s  (Content-Type: %s)" % (status, ctype))
+        if isinstance(parsed, (dict, list)):
+            shown = parsed
+            if isinstance(parsed, dict) and parsed.get("confirmation_token"):
+                shown = dict(parsed)
+                shown["confirmation_token"] = redact(parsed["confirmation_token"])
+            out("< " + json.dumps(shown, indent=2).replace("\n", "\n< "))
+        else:
+            out("< " + str(parsed).rstrip("\n").replace("\n", "\n< "))
+    return status, parsed
+
+
+def verdict(name, ok, evidence):
+    out("")
+    out("RESULT %s: %s -- %s" % (name, "PASS" if ok else "FAIL", evidence))
+
+
+def save(name, value):
+    with open(os.path.join(SHARED, name), "w", encoding="utf-8") as fh:
+        fh.write(str(value))
+
+
+def load(name):
+    with open(os.path.join(SHARED, name), "r", encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def poll_job(job_id, deadline_s=30):
+    end = time.monotonic() + deadline_s
+    last = None
+    while time.monotonic() < end:
+        status, body = req("GET", "/v1/exec/%s" % job_id, quiet=True)
+        last = (status, body)
+        if status == 200 and isinstance(body, dict) and body.get("state") != "running":
+            break
+        time.sleep(0.5)
+    out("-- final poll of job %s:" % job_id)
+    return req("GET", "/v1/exec/%s" % job_id)
+
+
+# ---------------------------------------------------------------- scenarios
+
+def s01_health_version():
+    header("01 GET /health (no token) + GET /v1/version")
+    s1, b1 = req("GET", "/health", tok=None)
+    s2, b2 = req("GET", "/v1/version")
+    ok = s1 == 200 and s2 == 200 and isinstance(b2, dict) and "version" in b2
+    verdict("01", ok, "health=%s %s; version=%s %s" % (s1, b1, s2, b2))
+
+
+def s02_bad_token():
+    header("02 bad token / missing token -> 401")
+    bad = secrets.token_hex(32)
+    s1, b1 = req("GET", "/v1/version", tok=bad)
+    s2, b2 = req("GET", "/v1/jobs", tok=None)
+    s3, b3 = req("GET", "/v1/jobs", tok="not-hex")
+    codes = [s1, s2, s3]
+    ok = codes == [401, 401, 401]
+    verdict("02", ok, "statuses=%s code=%s" % (codes, (b1 or {}).get("error", {}).get("code")
+                                                 if isinstance(b1, dict) else b1))
+
+
+def s03_client():
+    header("03 jobs/health via the REAL client CLI + Python client library")
+    env = dict(os.environ)
+    env["DOCKERCTL_BASE_URL"] = BASE
+    env["DOCKERCTL_CA_FILE"] = CA
+    env.pop("DOCKERCTL_TOKEN", None)
+    results = []
+    for sub in ("health", "jobs"):
+        cmd = [sys.executable, "/opt/client/dockerctl", sub]
+        out("$ DOCKERCTL_BASE_URL=%s DOCKERCTL_CA_FILE=%s %s" % (BASE, CA, " ".join(cmd)))
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        out("  rc=%s" % p.returncode)
+        out("  stdout: %s" % p.stdout.strip())
+        out("  stderr: %s" % p.stderr.strip())
+        results.append(p.returncode)
+    out("")
+    out("$ python: DockerCtlClient(BASE, ca_file=CA).health()/.jobs()  (token from /run/secrets/dockerctl/token)")
+    sys.path.insert(0, "/opt/client")
+    import dockerctl_client  # noqa: E402
+
+    c = dockerctl_client.DockerCtlClient(BASE, ca_file=CA)
+    h = c.health()
+    j = c.jobs()
+    out("  health -> %r body=%s" % (h, json.dumps(h.body)))
+    out("  jobs   -> %r body=%s" % (j, json.dumps(j.body)))
+    ok = results == [0, 0] and h.ok and j.ok
+    verdict("03", ok, "cli rc=%s; lib health.ok=%s jobs.ok=%s status=%s" % (results, h.ok, j.ok, j.status))
+
+
+def s04_exec():
+    header("04 exec into sibling %s: uname -a, echo hi (+ poll + stream)" % TARGET)
+    ok = True
+    evidence = []
+    for argv in (["uname", "-a"], ["echo", "hi"]):
+        s, b = req("POST", "/v1/exec", {"container": TARGET, "argv": argv, "timeout_s": 20})
+        if s != 202:
+            ok = False
+            evidence.append("%s -> %s" % (argv, s))
+            continue
+        jid = b["job_id"]
+        ps, pb = poll_job(jid)
+        ss, sb = req("GET", "/v1/exec/%s/stream" % jid)
+        state = pb.get("state") if isinstance(pb, dict) else None
+        exit_code = pb.get("exit_code") if isinstance(pb, dict) else None
+        good = ps == 200 and state == "exited" and exit_code == 0 and ss == 200
+        if argv[0] == "echo":
+            good = good and "hi" in str(sb)
+        else:
+            good = good and "Linux" in str(sb)
+        ok = ok and good
+        evidence.append("%s state=%s exit=%s stream_has_output=%s" % (
+            " ".join(argv), state, exit_code, ("hi" in str(sb)) if argv[0] == "echo" else ("Linux" in str(sb))))
+    # DELETE on a finished job (cancel surface), informational only
+    verdict("04", ok, "; ".join(evidence))
+
+
+def s05_logs():
+    header("05 logs tail + follow (follow_timeout_s from ini) for %s" % TARGET)
+    s1, b1 = req("GET", "/v1/logs?container=%s&tail=5" % TARGET)
+    t0 = time.monotonic()
+    s2, b2 = req("GET", "/v1/logs?container=%s&tail=2&follow=1" % TARGET, timeout=30)
+    dt = time.monotonic() - t0
+    out("-- follow returned after %.2fs" % dt)
+    lines = b1.get("lines") if isinstance(b1, dict) else None
+    n_chunks = str(b2).count('"event":"chunk"')
+    ok = s1 == 200 and bool(lines) and s2 == 200 and n_chunks >= 2
+    verdict("05", ok, "tail lines=%s; follow chunks=%d in %.1fs" % (lines, n_chunks, dt))
+
+
+def s06a_run():
+    header("06a POST /v1/run ephemeral %s echo run-marker-e2e ttl_s=12" % RUN_IMAGE)
+    s, b = req("POST", "/v1/run", {"image": RUN_IMAGE, "argv": ["echo", "run-marker-e2e"], "ttl_s": 12})
+    if s == 202 and isinstance(b, dict):
+        save("run_job_id", b.get("job_id"))
+        save("run_container_id", b.get("container_id"))
+    time.sleep(2)
+    out("-- job status 2s after create:")
+    if s == 202:
+        req("GET", "/v1/exec/%s" % b.get("job_id"))
+    req("GET", "/v1/jobs")
+    verdict("06a", s == 202, "run accepted status=%s body=%s" % (s, b))
+
+
+def s06b_run_after_ttl():
+    header("06b /v1/run job state after the TTL elapsed")
+    jid = load("run_job_id")
+    s, b = req("GET", "/v1/exec/%s" % jid)
+    s2, b2 = req("GET", "/v1/exec/%s/stream" % jid)
+    req("GET", "/v1/jobs")
+    state = b.get("state") if isinstance(b, dict) else None
+    out("")
+    out("OBSERVATION 06: job state after ttl = %r, exit_code=%r, stream has marker=%s"
+        % (state, (b or {}).get("exit_code") if isinstance(b, dict) else None,
+           "run-marker-e2e" in str(b2)))
+
+
+def s07a_compose_restart():
+    header("07a POST /v1/compose action=restart (self-restart of the harness project)")
+    s, b = req("POST", "/v1/compose", {"action": "restart"})
+    if s == 202:
+        save("compose_restart_job", b.get("job_id"))
+    verdict("07a", s == 202, "compose restart accepted status=%s body=%s" % (s, b))
+
+
+def s07b_after_restart():
+    header("07b after self-restart: compose job status + stream (from the restarted harness)")
+    jid = load("compose_restart_job")
+    ps, pb = poll_job(jid, deadline_s=60)
+    ss, sb = req("GET", "/v1/exec/%s/stream" % jid)
+    ok = ps == 200 and isinstance(pb, dict) and pb.get("state") == "exited" and pb.get("exit_code") == 0
+    verdict("07b", ok, "compose job state=%s exit=%s" % (
+        pb.get("state") if isinstance(pb, dict) else pb,
+        pb.get("exit_code") if isinstance(pb, dict) else None))
+
+
+def s08_confirm():
+    header("08 confirm flow: compose down -> confirm_required -> self-approve with the AGENT token")
+    s1, b1 = req("POST", "/v1/compose", {"action": "down"})
+    intent = None
+    if isinstance(b1, dict):
+        intent = (b1.get("error") or {}).get("fields", {}).get("intent_id")
+    out("-- intent_id = %r" % intent)
+    out("-- (control) request a token BEFORE approval:")
+    s2, b2 = req("POST", "/v1/confirm", {"intent_id": intent})
+    out("-- self-approval using the SAME agent bearer token:")
+    s3, b3 = req("POST", "/v1/confirm", {"approve": intent})
+    out("-- token issuance for the self-approved intent:")
+    s4, b4 = req("POST", "/v1/confirm", {"intent_id": intent})
+    tok = b4.get("confirmation_token") if isinstance(b4, dict) else None
+    if tok:
+        save("confirm_token", tok)
+    out("")
+    out("-- NOTE: the confirmation token is NOT consumed here; it is used as the")
+    out("--       very last step of the run (08b) so nothing needed is taken down early.")
+    hole = s1 == 403 and s3 == 200 and s4 == 201 and bool(tok)
+    out("")
+    out("RESULT 08: %s -- down=%s %s; pre-approval token=%s; approve(agent token)=%s; token=%s %s" % (
+        "BUG-CONFIRMED (agent can self-approve)" if hole else "NOT-REPRODUCED",
+        s1, (b1 or {}).get("error", {}).get("code") if isinstance(b1, dict) else b1,
+        s2, s3, s4, "issued" if tok else b4))
+
+
+def s08b_consume():
+    header("08b consume the self-issued confirmation token: compose down (last step)")
+    tok = load("confirm_token")
+    out("-- confirmation_token = %s" % redact(tok))
+    body = {"action": "down", "confirmation_token": tok}
+    out("> POST %s/v1/compose" % BASE)
+    out(">   body: %s" % json.dumps({"action": "down", "confirmation_token": redact(tok)}))
+    s, b = req("POST", "/v1/compose", body, quiet=True)
+    out("< %s" % s)
+    out("< " + json.dumps(b, indent=2).replace("\n", "\n< ") if isinstance(b, dict) else "< %s" % b)
+    if s == 202:
+        save("compose_down_job", b.get("job_id"))
+    out("RESULT 08b: %s -- compose down with self-approved token -> %s %s" % (
+        "BUG-CONFIRMED (dangerous op executed without host approval)" if s == 202 else "NOT-REPRODUCED",
+        s, b))
+
+
+def s09_scope():
+    header("09 scope enforcement: unlisted name, regex-matching but off-network, shell argv")
+    s1, b1 = req("POST", "/v1/exec", {"container": "dctl-e2e-unlisted", "argv": ["echo", "x"]})
+    s2, b2 = req("POST", "/v1/exec", {"container": OUTSIDER, "argv": ["echo", "x"]})
+    s3, b3 = req("GET", "/v1/logs?container=%s&tail=1" % OUTSIDER)
+    s4, b4 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["sh", "-c", "id"]})
+    s5, b5 = req("POST", "/v1/exec", {"container": "dctl-e2e-target-ghost", "argv": ["echo", "x"]})
+
+    def code(b):
+        return (b.get("error") or {}).get("code") if isinstance(b, dict) else b
+
+    def cause(b):
+        return ((b.get("error") or {}).get("fields") or {}).get("cause") if isinstance(b, dict) else None
+
+    ok = (s1, code(b1)) == (403, "scope_denied") and (s2, code(b2)) == (403, "scope_denied") \
+        and s3 == 403 and (s4, code(b4)) == (400, "argv_not_allowed")
+    verdict("09", ok, "unlisted=%s %s/%s; off-network=%s %s/%s; logs off-network=%s %s; sh=%s %s; ghost=%s %s" % (
+        s1, code(b1), cause(b1), s2, code(b2), cause(b2), s3, code(b3), s4, code(b4), s5, code(b5)))
+
+
+def s10_outside():
+    header("10 request from a container on a DIFFERENT network (not accept_from)")
+    s1, b1 = req("GET", "/health", tok=None)
+    s2, b2 = req("GET", "/v1/version", tok=token())
+    s3, b3 = req("POST", "/v1/exec", {"container": TARGET, "argv": ["echo", "x"]}, tok=token())
+
+    def code(b):
+        return (b.get("error") or {}).get("code") if isinstance(b, dict) else b
+
+    ok = all(s == 403 and code(b) == "source_network_denied" for s, b in ((s1, b1), (s2, b2), (s3, b3)))
+    refused = all(s is None for s in (s1, s2, s3))
+    verdict("10", ok or refused, "health=%s %s; version(valid token)=%s %s; exec=%s %s" % (
+        s1, code(b1), s2, code(b2), s3, code(b3)))
+
+
+def wait_ready():
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        s, _ = req("GET", "/health", tok=None, quiet=True, timeout=3)
+        if s == 200:
+            out("daemon ready")
+            return 0
+        time.sleep(1)
+    out("daemon NOT ready (last=%s)" % s)
+    return 1
+
+
+SCENARIOS = {
+    "ready": wait_ready,
+    "01": s01_health_version,
+    "02": s02_bad_token,
+    "03": s03_client,
+    "04": s04_exec,
+    "05": s05_logs,
+    "06a": s06a_run,
+    "06b": s06b_run_after_ttl,
+    "07a": s07a_compose_restart,
+    "07b": s07b_after_restart,
+    "08": s08_confirm,
+    "08b": s08b_consume,
+    "09": s09_scope,
+    "10": s10_outside,
+}
+
+if __name__ == "__main__":
+    fn = SCENARIOS[sys.argv[1]]
+    rc = fn()
+    sys.exit(rc or 0)

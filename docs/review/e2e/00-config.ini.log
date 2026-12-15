@@ -1,0 +1,42 @@
+[server]
+listen_port = 18443
+allow_loopback = false
+state_dir = /private/tmp/dctl-e2e.71aQOi/state
+cert_file = /private/tmp/dctl-e2e.71aQOi/certs/server.crt
+key_file = /private/tmp/dctl-e2e.71aQOi/certs/server.key
+
+[networks]
+accept_from = bob-harness-network
+operable = bob-harness-network
+cache_refresh_s = 2
+refresh_on_miss = true
+
+[auth]
+keys = a95d4e...(redacted)
+boot_fail_closed = true
+
+[limits]
+exec_start_per_min = 30
+concurrent_execs = 4
+compose_ops_per_min = 10
+control_ops_per_min = 120
+follow_timeout_s = 3
+run_default_ttl_s = 60
+run_ttl_cap_s = 120
+
+[containers]
+target = ^dctl-e2e-(target|outsider)$
+
+[compose]
+pinned_project_dir = /private/tmp/dctl-e2e.71aQOi/dctl-e2e-harness
+compose_files = compose.yaml
+
+[images]
+allow = dctl-e2e-alpine
+
+[argv_rules]
+exact = echo hi
+prefix = uname
+        echo
+        cat
+        ls

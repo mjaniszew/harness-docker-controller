@@ -1,0 +1,70 @@
+# scenario 09 run from container dctl-e2e-harness at 2026-12-15T10:48:35Z
+
+========================================================================
+== 09 scope enforcement: unlisted name, regex-matching but off-network, shell argv
+== at 2026-12-15T10:48:35Z
+========================================================================
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"container": "dctl-e2e-unlisted", "argv": ["echo", "x"]}
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "scope_denied",
+<     "message": "container is not in the approved containers map",
+<     "fields": {
+<       "cause": "allowlist"
+<     }
+<   }
+< }
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"container": "dctl-e2e-outsider", "argv": ["echo", "x"]}
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "scope_denied",
+<     "message": "container is not on an operable network",
+<     "fields": {
+<       "cause": "membership"
+<     }
+<   }
+< }
+> GET https://172.21.0.1:18443/v1/logs?container=dctl-e2e-outsider&tail=1
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "scope_denied",
+<     "message": "container is not on an operable network",
+<     "fields": {
+<       "cause": "membership"
+<     }
+<   }
+< }
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"container": "dctl-e2e-target", "argv": ["sh", "-c", "id"]}
+< 400  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "argv_not_allowed",
+<     "message": "argv[0] 'sh' is in the built-in deny set (shell/su binaries)",
+<     "fields": {}
+<   }
+< }
+> POST https://172.21.0.1:18443/v1/exec
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"container": "dctl-e2e-target-ghost", "argv": ["echo", "x"]}
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "scope_denied",
+<     "message": "container is not in the approved containers map",
+<     "fields": {
+<       "cause": "allowlist"
+<     }
+<   }
+< }
+
+RESULT 09: PASS -- unlisted=403 scope_denied/allowlist; off-network=403 scope_denied/membership; logs off-network=403 scope_denied; sh=400 argv_not_allowed; ghost=403 scope_denied

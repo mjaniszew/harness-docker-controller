@@ -1,0 +1,20 @@
+# scenario 03 run from container dctl-e2e-harness at 2026-12-15T10:48:08Z
+
+========================================================================
+== 03 jobs/health via the REAL client CLI + Python client library
+== at 2026-12-15T10:48:08Z
+========================================================================
+$ DOCKERCTL_BASE_URL=https://172.21.0.1:18443 DOCKERCTL_CA_FILE=/run/secrets/dockerctl/ca.crt /usr/local/bin/python /opt/client/dockerctl health
+  rc=0
+  stdout: {"status": 200, "body": {"status": "ok"}}
+  stderr: 
+$ DOCKERCTL_BASE_URL=https://172.21.0.1:18443 DOCKERCTL_CA_FILE=/run/secrets/dockerctl/ca.crt /usr/local/bin/python /opt/client/dockerctl jobs
+  rc=0
+  stdout: {"status": 200, "body": {"jobs": []}}
+  stderr: 
+
+$ python: DockerCtlClient(BASE, ca_file=CA).health()/.jobs()  (token from /run/secrets/dockerctl/token)
+  health -> ClientResult(ok=True, degraded=False, status=200, error=None, attempts=1) body={"status": "ok"}
+  jobs   -> ClientResult(ok=True, degraded=False, status=200, error=None, attempts=1) body={"jobs": []}
+
+RESULT 03: PASS -- cli rc=[0, 0]; lib health.ok=True jobs.ok=True status=200

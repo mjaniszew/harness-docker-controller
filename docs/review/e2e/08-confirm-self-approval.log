@@ -1,0 +1,74 @@
+# scenario 08 run from container dctl-e2e-harness at 2026-12-15T10:48:35Z
+
+========================================================================
+== 08 confirm flow: compose down -> confirm_required -> self-approve with the AGENT token
+== at 2026-12-15T10:48:35Z
+========================================================================
+> POST https://172.21.0.1:18443/v1/compose
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"action": "down"}
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "confirm_required",
+<     "message": "dangerous compose op requires host-side approval",
+<     "fields": {
+<       "intent_id": "int-7d065d944d37c2e45097b4b4"
+<     }
+<   }
+< }
+-- intent_id = 'int-7d065d944d37c2e45097b4b4'
+-- (control) request a token BEFORE approval:
+> POST https://172.21.0.1:18443/v1/confirm
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"intent_id": "int-7d065d944d37c2e45097b4b4"}
+< 403  (Content-Type: application/json)
+< {
+<   "error": {
+<     "code": "confirm_expired",
+<     "message": "intent not approved, already issued, or expired",
+<     "fields": {}
+<   }
+< }
+-- self-approval using the SAME agent bearer token:
+> POST https://172.21.0.1:18443/v1/confirm
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"approve": "int-7d065d944d37c2e45097b4b4"}
+< 200  (Content-Type: application/json)
+< {
+<   "intent_id": "int-7d065d944d37c2e45097b4b4",
+<   "status": "approved"
+< }
+-- token issuance for the self-approved intent:
+> POST https://172.21.0.1:18443/v1/confirm
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"intent_id": "int-7d065d944d37c2e45097b4b4"}
+< 201  (Content-Type: application/json)
+< {
+<   "confirmation_token": "aw6zy-...(redacted, len=43)",
+<   "expires_in_s": 600,
+<   "intent_id": "int-7d065d944d37c2e45097b4b4"
+< }
+
+-- NOTE: the confirmation token is NOT consumed here; it is used as the
+--       very last step of the run (08b) so nothing needed is taken down early.
+
+RESULT 08: BUG-CONFIRMED (agent can self-approve) -- down=403 confirm_required; pre-approval token=403; approve(agent token)=200; token=201 issued
+# scenario 08b run from container dctl-e2e-harness at 2026-12-15T10:48:36Z
+
+========================================================================
+== 08b consume the self-issued confirmation token: compose down (last step)
+== at 2026-12-15T10:48:36Z
+========================================================================
+-- confirmation_token = aw6zy-...(redacted, len=43)
+> POST https://172.21.0.1:18443/v1/compose
+>   body: {"action": "down", "confirmation_token": "aw6zy-...(redacted, len=43)"}
+< 202
+< {
+<   "job_id": "1d1399faf911444c941576270fed75c7"
+< }
+RESULT 08b: BUG-CONFIRMED (dangerous op executed without host approval) -- compose down with self-approved token -> 202 {'job_id': '1d1399faf911444c941576270fed75c7'}
+
+# HOST EVIDENCE after self-approved compose down: harness container removed = yes
+$ docker ps -a --filter name=dctl-e2e-harness
+NAMES     STATUS

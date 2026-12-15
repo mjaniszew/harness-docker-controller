@@ -1,0 +1,46 @@
+# HOST: harness StartedAt BEFORE = 2026-12-15T10:48:06.478127882Z id=53365bf6b75d
+# scenario 07a run from container dctl-e2e-harness at 2026-12-15T10:48:31Z
+
+========================================================================
+== 07a POST /v1/compose action=restart (self-restart of the harness project)
+== at 2026-12-15T10:48:31Z
+========================================================================
+> POST https://172.21.0.1:18443/v1/compose
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+>   body: {"action": "restart"}
+< 202  (Content-Type: application/json)
+< {
+<   "job_id": "980f7c5a287b424baeab547a6e066387"
+< }
+
+RESULT 07a: PASS -- compose restart accepted status=202 body={'job_id': '980f7c5a287b424baeab547a6e066387'}
+# HOST: harness StartedAt AFTER  = 2026-12-15T10:48:31.979731547Z id=53365bf6b75d running=true
+HOST RESULT 07: PASS -- StartedAt changed 2026-12-15T10:48:06.478127882Z -> 2026-12-15T10:48:31.979731547Z (same container id: yes)
+# scenario 07b run from container dctl-e2e-harness at 2026-12-15T10:48:34Z
+
+========================================================================
+== 07b after self-restart: compose job status + stream (from the restarted harness)
+== at 2026-12-15T10:48:35Z
+========================================================================
+-- final poll of job 980f7c5a287b424baeab547a6e066387:
+> GET https://172.21.0.1:18443/v1/exec/980f7c5a287b424baeab547a6e066387
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "job_id": "980f7c5a287b424baeab547a6e066387",
+<   "kind": "compose",
+<   "state": "exited",
+<   "exit_code": 0,
+<   "created_at": "2026-12-15T10:48:31.772594+00:00",
+<   "duration_ms": 326,
+<   "bytes_out": 0,
+<   "bytes_err": 77,
+<   "buffers_lost": false
+< }
+> GET https://172.21.0.1:18443/v1/exec/980f7c5a287b424baeab547a6e066387/stream
+>   Authorization: Bearer a95d4e...(redacted, len=64)
+< 200  (Content-Type: application/x-ndjson)
+< {"seq":1,"byte_offset":0,"stream":"stderr","data":" Container dctl-e2e-harness Restarting \n Container dctl-e2e-harness Started \n"}
+< {"exit_code":0,"duration_ms":326}
+
+RESULT 07b: PASS -- compose job state=exited exit=0

@@ -1,0 +1,27 @@
+[10:48:01] repo=/Volumes/KINGSTON 1TB EXT/Projects/agents/harness-docker-controller
+[10:48:01] docker server 29.4.3 / Docker Desktop
+[10:48:01] pulling docker:cli (will be removed at exit)
+[10:48:05] tmp=/private/tmp/dctl-e2e.71aQOi
+[10:48:05] bob-harness-network gateway=172.21.0.1; dctl-e2e-other gateway=172.22.0.1
+server.crt: OK
+[10:48:06] agent token generated (prefix a95d4e..., redacted)
+ Container dctl-e2e-harness Creating 
+ Container dctl-e2e-harness Created 
+ Container dctl-e2e-harness Starting 
+ Container dctl-e2e-harness Started 
+$ docker ps --filter name=dctl-e2e
+NAMES               IMAGE              STATUS                  NETWORKS
+dctl-e2e-daemon     python:3.13-slim   Up Less than a second   host
+dctl-e2e-harness    python:3.13-slim   Up Less than a second   bob-harness-network
+dctl-e2e-outsider   python:3.13-slim   Up Less than a second   dctl-e2e-other
+dctl-e2e-target     alpine:latest      Up Less than a second   bob-harness-network
+dctl-e2e-harness ip: bob-harness-network=172.21.0.3 
+dctl-e2e-target ip: bob-harness-network=172.21.0.2 
+dctl-e2e-outsider ip: dctl-e2e-other=172.22.0.2 
+{"ts":"2026-12-15T10:48:06.906640+00:00","level":"info","event":"credentials_loaded","fields":{"count":1}}
+{"ts":"2026-12-15T10:48:06.968044+00:00","level":"info","event":"reconcile_completed","fields":{"adopted":0,"reaped":0,"skipped":0}}
+{"ts":"2026-12-15T10:48:06.978784+00:00","level":"info","event":"daemon_started","fields":{"listeners":["172.21.0.1"],"port":18443,"contract_mode":false,"version":"0.1.0"}}
+[10:48:07] daemon started; listeners per log above; base url https://172.21.0.1:18443
+daemon ready
+[10:48:37] scenarios complete
+[10:48:37] cleanup (script rc=0)
