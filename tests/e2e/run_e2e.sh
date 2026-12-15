@@ -64,6 +64,9 @@ cleanup() {
     ids="$(docker ps -aq --filter "network=${n}" 2>/dev/null)"
     [ -n "${ids}" ] && docker rm -f ${ids} >/dev/null 2>&1
   done
+  if [ -n "${TMP}" ] && [ -f "${TMP}/shared/reconcile_container" ]; then
+    docker rm -f "$(cat "${TMP}/shared/reconcile_container")" >/dev/null 2>&1
+  fi
   docker network rm "${NET}" "${OTHER_NET}" >/dev/null 2>&1
   for t in ${TAGGED}; do docker rmi "${t}" >/dev/null 2>&1; done
   for i in ${PULLED}; do docker rmi "${i}" >/dev/null 2>&1; done
@@ -222,7 +225,8 @@ exec_start_per_min = 30
 concurrent_execs = 4
 compose_ops_per_min = 10
 control_ops_per_min = 120
-follow_timeout_s = 3
+; task 06: >= 6 s so a tail=2 follow sees lines keep arriving after the window is full
+follow_timeout_s = 6
 run_default_ttl_s = 60
 run_ttl_cap_s = 120
 
@@ -462,6 +466,61 @@ cp "${CFILE}.orig" "${CFILE}" && rm -f "${CFILE}.orig"
 echo "# HOST: compose.yaml restored" >> "${F11}"
 sc 11-compose-model 11b
 
+# ---- 17 idle-socket stall (task 06): the OUTSIDER holds idle raw TCP
+#      sockets (no TLS ClientHello) to the daemon; meanwhile the harness must
+#      still get /health within 2 s (handshake runs per connection in a worker)
+F17="${LOG_DIR}/17-idle-socket-stall.log"
+docker exec "${OUTSIDER}" rm -f /tmp/idle.opened /tmp/idle.stop /tmp/idle.result
+docker exec -d "${OUTSIDER}" python /opt/e2e/scenarios.py 17hold
+IDLE_OPEN=""
+for _ in $(seq 1 50); do
+  IDLE_OPEN="$(docker exec "${OUTSIDER}" cat /tmp/idle.opened 2>/dev/null || true)"
+  [ -n "${IDLE_OPEN}" ] && break
+  sleep 0.2
+done
+echo "# HOST: outsider idle holder: ${IDLE_OPEN:-<did not open>}" >> "${F17}"
+sc 17-idle-socket-stall 17
+docker exec "${OUTSIDER}" touch /tmp/idle.stop
+IDLE_RES=""
+for _ in $(seq 1 50); do
+  IDLE_RES="$(docker exec "${OUTSIDER}" cat /tmp/idle.result 2>/dev/null || true)"
+  [ -n "${IDLE_RES}" ] && break
+  sleep 0.2
+done
+{
+  echo "# HOST: outsider idle holder stopped: ${IDLE_RES:-<no result>}"
+  if [ -n "${IDLE_OPEN}" ] && echo "${IDLE_RES}" | grep -q " open"; then
+    echo "HOST RESULT 17: PASS -- idle sockets were still held open by the daemon while the harness check ran (${IDLE_RES})"
+  else
+    echo "HOST RESULT 17: FAIL -- idle holder opened='${IDLE_OPEN}' result='${IDLE_RES}'"
+  fi
+} >> "${F17}"
+
+# ---- 18 request body bounds (task 06)
+F18="${LOG_DIR}/18-body-bounds.log"
+AUDIT="${TMP}/state/audit/audit.jsonl"
+cnt() { grep -c "$1" "${AUDIT}" 2>/dev/null || true; }
+B413_0="$(cnt '"error_code":"body_too_large"')"; B413_0="${B413_0:-0}"
+sc 18-body-bounds 18
+OUT_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${OUTSIDER}")"
+SND_0="$(grep "\"peer_ip\":\"${OUT_IP}\"" "${AUDIT}" 2>/dev/null | grep -c 'source_network_denied' || true)"; SND_0="${SND_0:-0}"
+echo "# scenario 18b run from container ${OUTSIDER} (network ${OTHER_NET}, ip ${OUT_IP})" >> "${F18}"
+docker exec "${OUTSIDER}" python /opt/e2e/scenarios.py 18b >> "${F18}" 2>&1 || echo "(scenario driver rc=$?)" >> "${F18}"
+B413_1="$(cnt '"error_code":"body_too_large"')"; B413_1="${B413_1:-0}"
+SND_1="$(grep "\"peer_ip\":\"${OUT_IP}\"" "${AUDIT}" 2>/dev/null | grep -c 'source_network_denied' || true)"; SND_1="${SND_1:-0}"
+{
+  echo
+  echo "# HOST EVIDENCE: audit.jsonl lines for this scenario"
+  grep '"body_too_large"\|"invalid_argument"' "${AUDIT}" 2>/dev/null | tail -n 4
+  grep "\"peer_ip\":\"${OUT_IP}\"" "${AUDIT}" 2>/dev/null | tail -n 1
+  if [ "${B413_1}" -ge $((B413_0 + 2)) ] && [ "${SND_1}" -gt "${SND_0}" ] \
+     && [ "$(docker inspect -f '{{.State.Running}}' "${DAEMON}")" = "true" ]; then
+    echo "HOST RESULT 18: PASS -- audit body_too_large ${B413_0}->${B413_1}, outsider source_network_denied ${SND_0}->${SND_1}, daemon still running"
+  else
+    echo "HOST RESULT 18: FAIL -- audit body_too_large ${B413_0}->${B413_1}, outsider source_network_denied ${SND_0}->${SND_1}"
+  fi
+} >> "${F18}"
+
 # ---- 12 sandbox lifecycle (task 03)
 F12="${LOG_DIR}/12-sandbox.log"
 sc 12-sandbox 12a
@@ -623,6 +682,52 @@ RB1="$(grep -c '"event": *"rollback"' "${LASTGOOD}" 2>/dev/null || true)"; RB1="
   fi
 } >> "${F16}" 2>&1
 sc 16-self-update-rollback 16c
+
+# ---- 19 boot reconcile across a daemon restart (task 06): a live /v1/run
+#      container must be ADOPTED (not reaped) by the restarted daemon.
+#      The daemon container was started without --rm, so `docker restart`
+#      re-runs the same command; state (tokens, intents) is on the host bind
+#      mount and survives.
+F19="${LOG_DIR}/19-reconcile-restart.log"
+sc 19-reconcile-restart 19a
+RC_NAME="$(cat "${TMP}/shared/reconcile_container" 2>/dev/null || true)"
+RC0="$(docker logs "${DAEMON}" 2>&1 | grep -c '"event":"reconcile_completed"' || true)"; RC0="${RC0:-0}"
+D_BEFORE="$(docker inspect -f '{{.State.StartedAt}}' "${DAEMON}")"
+{
+  echo
+  echo "# HOST: run container = ${RC_NAME}; reconcile_completed lines so far = ${RC0}; daemon StartedAt = ${D_BEFORE}"
+  echo "\$ docker ps -a --filter name=dockerctl-run-"
+  docker ps -a --filter name=dockerctl-run- --format 'table {{.Names}}\t{{.Status}}\t{{.Label "dockerctl.job_id"}}'
+  echo "\$ docker restart ${DAEMON}"
+  docker restart -t 5 "${DAEMON}"
+} >> "${F19}" 2>&1
+UP19=0
+for _ in $(seq 1 40); do
+  n="$(docker logs "${DAEMON}" 2>&1 | grep -c '"event":"daemon_started"' || true)"
+  if [ "${n:-0}" -ge 2 ]; then UP19=1; break; fi
+  sleep 0.5
+done
+sc 19-reconcile-restart 19b
+RECON="$(docker logs "${DAEMON}" 2>&1 | grep '"event":"reconcile_completed"' | tail -n 1)"
+RC1="$(docker logs "${DAEMON}" 2>&1 | grep -c '"event":"reconcile_completed"' || true)"; RC1="${RC1:-0}"
+ADOPTED="$(printf '%s' "${RECON}" | sed -n 's/.*"adopted":\([0-9]*\).*/\1/p')"
+PRESENT="$(docker ps -a --filter "name=${RC_NAME:-none}" --format '{{.Names}} {{.Status}}' 2>/dev/null)"
+{
+  echo "# HOST: daemon StartedAt after = $(docker inspect -f '{{.State.StartedAt}}' "${DAEMON}"), second daemon_started seen=${UP19}"
+  echo "# HOST: reconcile_completed lines now = ${RC1}; last: ${RECON}"
+  echo "\$ docker ps -a --filter name=dockerctl-run-"
+  docker ps -a --filter name=dockerctl-run- --format 'table {{.Names}}\t{{.Status}}\t{{.Label "dockerctl.job_id"}}'
+  if [ "${UP19}" = "1" ] && [ "${RC1}" -gt "${RC0}" ] && [ "${ADOPTED:-0}" -ge 1 ] \
+     && [ -n "${RC_NAME}" ] && printf '%s' "${PRESENT}" | grep -q "^${RC_NAME} "; then
+    echo "HOST RESULT 19: PASS -- after restart reconcile_completed adopted=${ADOPTED}; ${PRESENT} still present (adopted, not reaped)"
+  else
+    echo "HOST RESULT 19: FAIL -- up=${UP19} reconcile lines ${RC0}->${RC1} adopted=${ADOPTED:-?} container='${PRESENT}'"
+  fi
+  if [ -n "${RC_NAME}" ]; then
+    echo "\$ docker rm -f ${RC_NAME}   # test cleanup: runs have no DELETE route"
+    docker rm -f "${RC_NAME}"
+  fi
+} >> "${F19}" 2>&1
 
 # ---- 08c LAST: HOST-side approval (dockerctl-confirm inside the daemon container,
 #      task 01: the only approval path), then the agent redeems + runs compose down

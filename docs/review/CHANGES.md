@@ -236,3 +236,33 @@ Decisions:
 - The agent service must define a healthcheck (`none` → rollback).
 
 Housekeeping: the `docker:cli` image I pulled for the task-07 compose-shape probe was removed.
+
+## Task 06: runtime robustness (RV-13, RV-14, RV-15, RV-16, RV-22), 2026-12-15
+
+Production code changed:
+- `dockerctl/jobs.py`: reconcile uses `ps -a --no-trunc` with NDJSON parsing; sandboxes are skipped.
+- `dockerctl/api.py`
+  - `/v1/logs` is metered; new `since`.
+  - Follow polls ≤ every 0.5 s with `--timestamps` and sliding-window de-duplication.
+  - Exec stream and logs follow are generators behind `[limits] max_streams` (`_GuardedStream` releases the slot on exhaustion, close or GC).
+- `dockerctl/middleware.py`: `Response.stream`, with a lazy `raw`; `Middleware.source_allowed()`.
+- `dockerctl/dockerctl.py`
+  - Pre-body checks: `Content-Length` 400/413 and the source gate before any read.
+  - Chunked writer.
+  - `_Server`: TLS handshake in the worker thread with `handshake_timeout_s`, a bounded `max_connections` semaphore, and **lingering close**.
+- `dockerctl/config.py`: `[server] handshake_timeout_s`, `max_body_bytes`, `max_connections`; `[limits] max_streams`.
+- `dockerctl/errors.py`: `body_too_large` (413), `too_many_streams` (429).
+
+Tests:
+- RV-13..16 markers removed.
+- New `tests/review/test_rv_22_streaming.py`, plus the lingering-close test.
+- Intentionally changed:
+  - the reconcile/adoption/jobs fixtures and `tests/fakes` emit real NDJSON
+  - the RV-14 follow window is 1.6 s
+  - the contract ini `max_body_bytes` is 16 MiB (deliberately oversized argv rows)
+
+E2E: 05 strengthened; new 17 (idle-socket stall), 18/18b (body bounds), 19 (reconcile across a daemon restart).
+
+Docs: RUNBOOK §Q, §O codes, example ini, OVERVIEW pointer.
+
+Known limitation (documented in §Q): an adopted `/v1/run` container loses its capture/TTL epilogue after a daemon restart; it stays until removed on the host.

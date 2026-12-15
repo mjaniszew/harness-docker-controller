@@ -1,0 +1,24 @@
+# HOST: outsider idle holder: 1797353707.164 4 sockets 172.21.0.1:18443
+# scenario 17 run from container dctl-e2e-harness at 2026-12-15T16:55:07Z
+
+========================================================================
+== 17 idle-socket stall: outsider holds idle raw TCP sockets; harness GET /health must answer < 2 s
+== at 2026-12-15T16:55:07Z
+========================================================================
+> GET https://172.21.0.1:18443/health
+>   Authorization: Bearer <none>
+< 200  (Content-Type: application/json)
+< {
+<   "status": "ok"
+< }
+> GET https://172.21.0.1:18443/v1/version
+>   Authorization: Bearer b72777...(redacted, len=64)
+< 200  (Content-Type: application/json)
+< {
+<   "version": "0.1.0",
+<   "api": "1"
+< }
+
+RESULT 17: PASS -- health=200 in 0.010s, version=200 (cumulative 0.013s) while idle sockets were open
+# HOST: outsider idle holder stopped: held 0.51s; at stop: open open open open
+HOST RESULT 17: PASS -- idle sockets were still held open by the daemon while the harness check ran (held 0.51s; at stop: open open open open)

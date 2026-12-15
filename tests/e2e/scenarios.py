@@ -223,17 +223,84 @@ def s04_exec():
     verdict("04", ok, "; ".join(evidence))
 
 
-def s05_logs():
-    header("05 logs tail + follow (follow_timeout_s from ini) for %s" % TARGET)
-    s1, b1 = req("GET", "/v1/logs?container=%s&tail=5" % TARGET)
+def _follow_lines(path, timeout=40):
+    """Stream an NDJSON follow response line by line, recording the arrival
+    time of each line. Returns (status, transfer-encoding, [(t, line)])."""
+    url = BASE + path
+    tok = token()
+    r = urllib.request.Request(url, method="GET")
+    r.add_header("Authorization", "Bearer " + tok)
+    out("> GET %s" % url)
+    out(">   Authorization: Bearer %s" % redact(tok))
     t0 = time.monotonic()
-    s2, b2 = req("GET", "/v1/logs?container=%s&tail=2&follow=1" % TARGET, timeout=30)
+    got = []
+    try:
+        with urllib.request.urlopen(r, timeout=timeout, context=_ctx()) as resp:
+            status = resp.status
+            te = resp.headers.get("Transfer-Encoding", "")
+            out("< %s  (Content-Type: %s, Transfer-Encoding: %s)" % (
+                status, resp.headers.get("Content-Type", ""), te))
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                dt = time.monotonic() - t0
+                got.append((dt, line))
+                out("< [+%5.2fs] %s" % (dt, line))
+    except urllib.error.HTTPError as exc:
+        out("< %s %s" % (exc.code, exc.read().decode("utf-8", "replace")))
+        return exc.code, "", got
+    except Exception as exc:
+        out("< CONNECTION ERROR: %r" % (exc,))
+        return None, "", got
+    return status, te, got
+
+
+def s05_logs():
+    header("05 logs tail + since + streamed follow (follow_timeout_s from ini) for %s" % TARGET)
+    s1, b1 = req("GET", "/v1/logs?container=%s&tail=5" % TARGET)
+    lines = b1.get("lines") if isinstance(b1, dict) else None
+    out("-- since=3 (non-follow, tail=50): only the last ~3 s of tick lines")
+    s3, b3 = req("GET", "/v1/logs?container=%s&tail=50&since=3" % TARGET)
+    since_lines = (b3.get("lines") or []) if isinstance(b3, dict) else []
+    since_ok = s3 == 200 and 1 <= len(since_lines) <= 4
+    out("-- follow with tail=2: lines must keep coming after the 2-line window is full")
+    t0 = time.monotonic()
+    s2, te, got = _follow_lines("/v1/logs?container=%s&tail=2&follow=1" % TARGET)
     dt = time.monotonic() - t0
     out("-- follow returned after %.2fs" % dt)
-    lines = b1.get("lines") if isinstance(b1, dict) else None
-    n_chunks = str(b2).count('"event":"chunk"')
-    ok = s1 == 200 and bool(lines) and s2 == 200 and n_chunks >= 2
-    verdict("05", ok, "tail lines=%s; follow chunks=%d in %.1fs" % (lines, n_chunks, dt))
+    data, end_ev, bad = [], None, 0
+    first_t = last_t = None
+    for t, line in got:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if ev.get("event") == "chunk":
+            data.append(ev.get("data"))
+            first_t = t if first_t is None else first_t
+            last_t = t
+        elif ev.get("event") == "end":
+            end_ev = ev
+    ticks = [d for d in data if str(d).startswith("tick ")]
+    dups = len(data) - len(set(data))
+    try:
+        nums = [int(str(d).split()[1]) for d in ticks]
+    except (IndexError, ValueError):
+        nums = []
+    monotonic_ok = nums == sorted(nums) and len(nums) == len(ticks)
+    ended_last = bool(got) and got[-1][1] == '{"event":"end","reason":"timeout"}'
+    streamed = first_t is not None and last_t is not None and (last_t - first_t) >= 2.0
+    follow_ok = s2 == 200 and "chunked" in te.lower() and len(set(ticks)) > 2 and dups == 0 \
+        and monotonic_ok and bad == 0 and end_ev == {"event": "end", "reason": "timeout"} and ended_last \
+        and streamed
+    ok = s1 == 200 and bool(lines) and since_ok and follow_ok
+    verdict("05", ok, "tail lines=%s; since=3 -> %s %d lines %s; follow %s TE=%s: %d distinct ticks %s, "
+            "dups=%d, ordered=%s, first chunk +%.1fs last chunk +%.1fs, end=%s in %.1fs" % (
+                lines, s3, len(since_lines), since_lines, s2, te or "-", len(set(ticks)),
+                nums, dups, monotonic_ok, first_t or -1, last_t or -1, end_ev, dt))
 
 
 def s06a_run():
@@ -606,6 +673,158 @@ def s16c():
     _self_update_job("16c", 1, "rollback")
 
 
+# ---------------------------------------------------------------- task 06
+
+def _host_port():
+    from urllib.parse import urlsplit
+    u = urlsplit(BASE)
+    return u.hostname, u.port or 443
+
+
+def s17hold():
+    """Runs in the OUTSIDER (docker exec -d): opens idle raw TCP sockets to
+    the daemon (no TLS ClientHello) and holds them until /tmp/idle.stop
+    appears, then records whether the daemon still had them open."""
+    import socket
+    host, port = _host_port()
+    socks = [socket.create_connection((host, port), timeout=5) for _ in range(4)]
+    opened = time.time()
+    with open("/tmp/idle.opened", "w") as fh:
+        fh.write("%.3f %d sockets %s:%s\n" % (opened, len(socks), host, port))
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not os.path.exists("/tmp/idle.stop"):
+        time.sleep(0.1)
+    states = []
+    for s in socks:
+        s.setblocking(False)
+        try:
+            states.append("closed-by-peer" if s.recv(1, socket.MSG_PEEK) == b"" else "data")
+        except BlockingIOError:
+            states.append("open")
+        except OSError as exc:
+            states.append("error:%s" % exc.__class__.__name__)
+        s.close()
+    with open("/tmp/idle.result", "w") as fh:
+        fh.write("held %.2fs; at stop: %s\n" % (time.time() - opened, " ".join(states)))
+
+
+def s17_idle_stall():
+    header("17 idle-socket stall: outsider holds idle raw TCP sockets; harness GET /health must answer < 2 s")
+    t0 = time.monotonic()
+    s, b = req("GET", "/health", tok=None, timeout=2)
+    dt = time.monotonic() - t0
+    s2, _ = req("GET", "/v1/version", timeout=2)
+    dt2 = time.monotonic() - t0
+    verdict("17", s == 200 and dt < 2.0 and s2 == 200,
+            "health=%s in %.3fs, version=%s (cumulative %.3fs) while idle sockets were open" % (s, dt, s2, dt2))
+
+
+def _raw(head_lines, body=b"", label="", timeout=10):
+    """Raw HTTP/1.1 over TLS: sends exactly the given header lines (+ body),
+    then reads until close. Returns (status, parsed body, note)."""
+    import socket
+    host, port = _host_port()
+    for ln in head_lines:
+        shown = ln
+        if ln.lower().startswith("authorization:"):
+            shown = "Authorization: Bearer " + redact(ln.split()[-1])
+        out(">   %s" % shown)
+    if body:
+        out(">   <body %d bytes>" % len(body))
+    raw = b""
+    note = ""
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        tls = _ctx().wrap_socket(sock, server_hostname=host)
+        tls.sendall(("\r\n".join(head_lines) + "\r\n\r\n").encode())
+        if body:
+            try:
+                tls.sendall(body)
+                note += "body sent; "
+            except OSError as exc:
+                note += "body send failed (%s); " % exc.__class__.__name__
+        while True:
+            try:
+                chunk = tls.recv(65536)
+            except (ssl.SSLZeroReturnError,):
+                break
+            if not chunk:
+                break
+            raw += chunk
+        tls.close()
+    except OSError as exc:
+        note += "connection error %r; " % (exc,)
+    if not raw:
+        out("< (no response) %s" % note)
+        return None, None, note
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n")[0].decode("latin-1")
+    out("< %s" % status_line)
+    for h in head.split(b"\r\n")[1:]:
+        out("<   %s" % h.decode("latin-1"))
+    try:
+        status = int(status_line.split()[1])
+    except (IndexError, ValueError):
+        status = None
+    try:
+        parsed = json.loads(rest.decode("utf-8", "replace"))
+    except ValueError:
+        parsed = rest.decode("utf-8", "replace")
+    out("< %s" % (json.dumps(parsed) if isinstance(parsed, dict) else parsed))
+    return status, parsed, note
+
+
+def _post_heads(length, tok):
+    host, port = _host_port()
+    return ["POST /v1/exec HTTP/1.1", "Host: %s:%s" % (host, port),
+            "Authorization: Bearer %s" % tok, "Content-Type: application/json",
+            "Content-Length: %s" % length, "Connection: close"]
+
+
+def s18_body_bounds():
+    header("18 body bounds from the harness: Content-Length 2 MiB (headers only) -> 413; 'abc' -> 400; /health after")
+    tok = token()
+    out("-- POST /v1/exec, Content-Length: 2097152, body NOT sent; response read right away")
+    s1, b1, n1 = _raw(_post_heads(2097152, tok))
+    out("-- POST /v1/exec, Content-Length: abc")
+    s2, b2, n2 = _raw(_post_heads("abc", tok))
+    out("-- POST /v1/exec with a body exactly 1 byte over max_body_bytes (1 MiB + 1), body sent")
+    s3, b3, n3 = _raw(_post_heads((1 << 20) + 1, tok), body=b"x" * ((1 << 20) + 1))
+    s4, _ = req("GET", "/health", tok=None, timeout=5)
+    over_ok = (s3 == 413 and _code(b3) == "body_too_large") or s3 is None  # reset tolerated (host checks audit)
+    ok = (s1, _code(b1)) == (413, "body_too_large") and (s2, _code(b2)) == (400, "invalid_argument") \
+        and over_ok and s4 == 200
+    verdict("18", ok, "CL=2MiB headers-only -> %s %s; CL=abc -> %s %s; 1MiB+1 body sent -> %s %s (%s); health after=%s" % (
+        s1, _code(b1), s2, _code(b2), s3, _code(b3), n3.strip() or "-", s4))
+
+
+def s18_outsider():
+    header("18b OUTSIDER POST /v1/exec with a 100 KiB body -> 403 source_network_denied (body never read)")
+    body = b"{" + b" " * (100 * 1024 - 2) + b"}"
+    s, b, n = _raw(_post_heads(len(body), token()), body=body)
+    verdict("18b", s == 403 and _code(b) == "source_network_denied",
+            "outsider 100 KiB POST -> %s %s (%s)" % (s, _code(b), n.strip() or "-"))
+
+
+def s19a_run_sleeper():
+    header("19a POST /v1/run %s ttl_s=60 (to be adopted across a daemon restart)" % SLEEPER_IMAGE)
+    s, b = req("POST", "/v1/run", {"image": SLEEPER_IMAGE, "argv": ["echo", "x"], "ttl_s": 60})
+    if s == 202 and isinstance(b, dict):
+        save("reconcile_container", b.get("container"))
+        save("reconcile_job", b.get("job_id"))
+    verdict("19a", s == 202 and isinstance(b, dict) and str(b.get("container", "")).startswith("dockerctl-run-"),
+            "run=%s %s" % (s, b))
+
+
+def s19b_after_daemon_restart():
+    header("19b after the HOST restarted the daemon container: /health + version")
+    hs = _wait_health(deadline_s=60)
+    s2, b2 = req("GET", "/v1/version")
+    s3, b3 = req("GET", "/v1/jobs")
+    verdict("19b", hs == 200 and s2 == 200 and s3 == 200,
+            "health=%s; version=%s; jobs=%s" % (hs, s2, s3))
+
+
 def wait_ready():
     end = time.monotonic() + 60
     while time.monotonic() < end:
@@ -649,6 +868,12 @@ SCENARIOS = {
     "16a": s16a,
     "16b": s16b,
     "16c": s16c,
+    "17hold": s17hold,
+    "17": s17_idle_stall,
+    "18": s18_body_bounds,
+    "18b": s18_outsider,
+    "19a": s19a_run_sleeper,
+    "19b": s19b_after_daemon_restart,
 }
 
 if __name__ == "__main__":

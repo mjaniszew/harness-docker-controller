@@ -1,8 +1,8 @@
-# scenario 03 run from container dctl-e2e-harness at 2026-12-15T16:10:01Z
+# scenario 03 run from container dctl-e2e-harness at 2026-12-15T16:54:27Z
 
 ========================================================================
 == 03 jobs/health via the REAL client CLI + Python client library
-== at 2026-12-15T16:10:01Z
+== at 2026-12-15T16:54:27Z
 ========================================================================
 $ DOCKERCTL_BASE_URL=https://172.21.0.1:18443 DOCKERCTL_CA_FILE=/run/secrets/dockerctl/ca.crt /usr/local/bin/python /opt/client/dockerctl health
   rc=0

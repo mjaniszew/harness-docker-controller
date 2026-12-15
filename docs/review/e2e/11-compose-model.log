@@ -1,13 +1,13 @@
 # HOST: pinned compose.yaml now contains:
 4:    privileged: true
-# scenario 11a run from container dctl-e2e-harness at 2026-12-15T16:10:36Z
+# scenario 11a run from container dctl-e2e-harness at 2026-12-15T16:55:06Z
 
 ========================================================================
 == 11a compose up after the pinned compose file gained privileged: true (task 07)
-== at 2026-12-15T16:10:36Z
+== at 2026-12-15T16:55:06Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/compose
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"action": "up"}
 < 403  (Content-Type: application/json)
 < {
@@ -23,14 +23,14 @@
 
 RESULT 11a: PASS -- compose up (privileged model) -> 403 scope_denied fields={'key': 'privileged', 'service': 'harness'}
 # HOST: compose.yaml restored
-# scenario 11b run from container dctl-e2e-harness at 2026-12-15T16:10:36Z
+# scenario 11b run from container dctl-e2e-harness at 2026-12-15T16:55:06Z
 
 ========================================================================
 == 11b compose up of the clean, never-approved model -> host approval required (task 07)
-== at 2026-12-15T16:10:37Z
+== at 2026-12-15T16:55:06Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/compose
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"action": "up"}
 < 403  (Content-Type: application/json)
 < {
@@ -38,7 +38,7 @@ RESULT 11a: PASS -- compose up (privileged model) -> 403 scope_denied fields={'k
 <     "code": "confirm_required",
 <     "message": "compose up requires host-side approval",
 <     "fields": {
-<       "intent_id": "int-438fa011f27bac9687190b6d"
+<       "intent_id": "int-ba14ef0abd4e4cffbced61be"
 <     }
 <   }
 < }

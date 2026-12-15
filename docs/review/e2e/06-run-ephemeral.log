@@ -1,181 +1,181 @@
-# scenario 06a run from container dctl-e2e-harness at 2026-12-15T16:10:06Z
+# scenario 06a run from container dctl-e2e-harness at 2026-12-15T16:54:36Z
 
 ========================================================================
 == 06a POST /v1/run ephemeral dctl-e2e-alpine:1 echo run-marker-e2e ttl_s=12
-== at 2026-12-15T16:10:07Z
+== at 2026-12-15T16:54:36Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/run
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"image": "dctl-e2e-alpine:1", "argv": ["echo", "run-marker-e2e"], "ttl_s": 12}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "2c61d362c4414adeabffc60cef06b975",
-<   "container_id": "92263ee63cef27c5db79608cb06cf27285ecd4ccd0a8605a76c05d7ff231e608",
-<   "container": "dockerctl-run-2c61d362",
+<   "job_id": "0fb4a22fa77048f5b1eaa671b69f8cf0",
+<   "container_id": "e1c99e11616fd6e389147b7ec7e52cebf4f51c239e74e273d76616d409d5cfa2",
+<   "container": "dockerctl-run-0fb4a22f",
 <   "network": "bob-harness-network"
 < }
 -- job status 2s after create:
-> GET https://172.21.0.1:18443/v1/exec/2c61d362c4414adeabffc60cef06b975
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/0fb4a22fa77048f5b1eaa671b69f8cf0
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "2c61d362c4414adeabffc60cef06b975",
+<   "job_id": "0fb4a22fa77048f5b1eaa671b69f8cf0",
 <   "kind": "run",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:10:07.073081+00:00",
-<   "duration_ms": 313,
+<   "created_at": "2026-12-15T16:54:36.627101+00:00",
+<   "duration_ms": 335,
 <   "bytes_out": 15,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
 > GET https://172.21.0.1:18443/v1/jobs
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "jobs": []
 < }
 
-RESULT 06a: PASS -- run accepted status=202 body={'job_id': '2c61d362c4414adeabffc60cef06b975', 'container_id': '92263ee63cef27c5db79608cb06cf27285ecd4ccd0a8605a76c05d7ff231e608', 'container': 'dockerctl-run-2c61d362', 'network': 'bob-harness-network'}
+RESULT 06a: PASS -- run accepted status=202 body={'job_id': '0fb4a22fa77048f5b1eaa671b69f8cf0', 'container_id': 'e1c99e11616fd6e389147b7ec7e52cebf4f51c239e74e273d76616d409d5cfa2', 'container': 'dockerctl-run-0fb4a22f', 'network': 'bob-harness-network'}
 
-# HOST EVIDENCE ~5s after POST /v1/run (ttl_s=12), job=2c61d362c4414adeabffc60cef06b975 cid=92263ee63cef
-$ docker ps -a --filter label=dockerctl.job_id=2c61d362c4414adeabffc60cef06b975
+# HOST EVIDENCE ~5s after POST /v1/run (ttl_s=12), job=0fb4a22fa77048f5b1eaa671b69f8cf0 cid=e1c99e11616f
+$ docker ps -a --filter label=dockerctl.job_id=0fb4a22fa77048f5b1eaa671b69f8cf0
 CONTAINER ID   NAMES     IMAGE     COMMAND   STATUS
-$ docker inspect -f 'status={{.State.Status}} started_at={{.State.StartedAt}} exit={{.State.ExitCode}}' 92263ee63cef
+$ docker inspect -f 'status={{.State.Status}} started_at={{.State.StartedAt}} exit={{.State.ExitCode}}' e1c99e11616f
 
-error: no such object: 92263ee63cef27c5db79608cb06cf27285ecd4ccd0a8605a76c05d7ff231e608
-$ docker logs 92263ee63cef
-Error response from daemon: No such container: 92263ee63cef27c5db79608cb06cf27285ecd4ccd0a8605a76c05d7ff231e608
+error: no such object: e1c99e11616fd6e389147b7ec7e52cebf4f51c239e74e273d76616d409d5cfa2
+$ docker logs e1c99e11616f
+Error response from daemon: No such container: e1c99e11616fd6e389147b7ec7e52cebf4f51c239e74e273d76616d409d5cfa2
 (end of docker logs)
-# scenario 06b run from container dctl-e2e-harness at 2026-12-15T16:10:24Z
+# scenario 06b run from container dctl-e2e-harness at 2026-12-15T16:54:53Z
 
 ========================================================================
 == 06b /v1/run job: real state, exit code and captured output
-== at 2026-12-15T16:10:24Z
+== at 2026-12-15T16:54:54Z
 ========================================================================
--- final poll of job 2c61d362c4414adeabffc60cef06b975:
-> GET https://172.21.0.1:18443/v1/exec/2c61d362c4414adeabffc60cef06b975
->   Authorization: Bearer 81f01b...(redacted, len=64)
+-- final poll of job 0fb4a22fa77048f5b1eaa671b69f8cf0:
+> GET https://172.21.0.1:18443/v1/exec/0fb4a22fa77048f5b1eaa671b69f8cf0
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "2c61d362c4414adeabffc60cef06b975",
+<   "job_id": "0fb4a22fa77048f5b1eaa671b69f8cf0",
 <   "kind": "run",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:10:07.073081+00:00",
-<   "duration_ms": 313,
+<   "created_at": "2026-12-15T16:54:36.627101+00:00",
+<   "duration_ms": 335,
 <   "bytes_out": 15,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/2c61d362c4414adeabffc60cef06b975/stream
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/0fb4a22fa77048f5b1eaa671b69f8cf0/stream
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stdout","data":"run-marker-e2e\n"}
-< {"exit_code":0,"duration_ms":313}
+< {"exit_code":0,"duration_ms":335}
 > GET https://172.21.0.1:18443/v1/jobs
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "jobs": []
 < }
 
-RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 313}
-# scenario 06c run from container dctl-e2e-harness at 2026-12-15T16:10:24Z
+RESULT 06b: PASS -- state='exited' exit_code=0 stdout='run-marker-e2e' terminal={'exit_code': 0, 'duration_ms': 335}
+# scenario 06c run from container dctl-e2e-harness at 2026-12-15T16:54:54Z
 
 ========================================================================
 == 06c /v1/run with an image whose entrypoint writes stderr and exits 3 (dctl-e2e-alpine:exit3)
-== at 2026-12-15T16:10:24Z
+== at 2026-12-15T16:54:54Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/run
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"image": "dctl-e2e-alpine:exit3", "argv": ["echo", "x"], "ttl_s": 20}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "a12efc805ac14bfab27cf3e8f1fa92ec",
-<   "container_id": "8adcbea1593880d516dea4382f5a435f56f9bd15b9849de1e4d6c70d8956ec77",
-<   "container": "dockerctl-run-a12efc80",
+<   "job_id": "fa7bc6114b7149e48ced815c971b0116",
+<   "container_id": "212dc1bbc6557742ed2c98149ba9a5dace7f52435302f727817d6dea7042c6ee",
+<   "container": "dockerctl-run-fa7bc611",
 <   "network": "bob-harness-network"
 < }
--- final poll of job a12efc805ac14bfab27cf3e8f1fa92ec:
-> GET https://172.21.0.1:18443/v1/exec/a12efc805ac14bfab27cf3e8f1fa92ec
->   Authorization: Bearer 81f01b...(redacted, len=64)
+-- final poll of job fa7bc6114b7149e48ced815c971b0116:
+> GET https://172.21.0.1:18443/v1/exec/fa7bc6114b7149e48ced815c971b0116
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "a12efc805ac14bfab27cf3e8f1fa92ec",
+<   "job_id": "fa7bc6114b7149e48ced815c971b0116",
 <   "kind": "run",
 <   "state": "exited",
 <   "exit_code": 3,
-<   "created_at": "2026-12-15T16:10:24.985430+00:00",
-<   "duration_ms": 293,
+<   "created_at": "2026-12-15T16:54:54.541407+00:00",
+<   "duration_ms": 303,
 <   "bytes_out": 0,
 <   "bytes_err": 11,
 <   "buffers_lost": false
 < }
-> GET https://172.21.0.1:18443/v1/exec/a12efc805ac14bfab27cf3e8f1fa92ec/stream
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/fa7bc6114b7149e48ced815c971b0116/stream
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stderr","data":"err-marker\n"}
-< {"exit_code":3,"duration_ms":293}
+< {"exit_code":3,"duration_ms":303}
 
-RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 293}
-# scenario 06d run from container dctl-e2e-harness at 2026-12-15T16:10:25Z
+RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'exit_code': 3, 'duration_ms': 303}
+# scenario 06d run from container dctl-e2e-harness at 2026-12-15T16:54:54Z
 
 ========================================================================
 == 06d a live /v1/run container is reachable via /v1/logs and /v1/exec, then cancelled (dctl-e2e-alpine:sleeper)
-== at 2026-12-15T16:10:25Z
+== at 2026-12-15T16:54:55Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/run
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"image": "dctl-e2e-alpine:sleeper", "argv": ["echo", "x"], "ttl_s": 60}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "a90cf5b4342a41ecb35e71b67f90af6c",
-<   "container_id": "e489bd5de2228d4f4abfdbfc77b93ecb01a2ecadbc1a9d4730dd602fa4841e82",
-<   "container": "dockerctl-run-a90cf5b4",
+<   "job_id": "273b55f69d7948d0a0f4994a1d7ba576",
+<   "container_id": "40cb4a6c4d6d045138c0c18ef94363426d6a22f822ddc5448836d4b416f5797e",
+<   "container": "dockerctl-run-273b55f6",
 <   "network": "bob-harness-network"
 < }
-> GET https://172.21.0.1:18443/v1/logs?container=dockerctl-run-a90cf5b4&tail=20
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/logs?container=dockerctl-run-273b55f6&tail=20
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "container": "dockerctl-run-a90cf5b4",
+<   "container": "dockerctl-run-273b55f6",
 <   "lines": [
 <     "alive"
 <   ],
 <   "truncated": false
 < }
 > POST https://172.21.0.1:18443/v1/exec
->   Authorization: Bearer 81f01b...(redacted, len=64)
->   body: {"container": "dockerctl-run-a90cf5b4", "argv": ["cat", "/etc/hostname"]}
+>   Authorization: Bearer b72777...(redacted, len=64)
+>   body: {"container": "dockerctl-run-273b55f6", "argv": ["cat", "/etc/hostname"]}
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "f4493fdc3aa7466090f05e8900dad186"
+<   "job_id": "303eae589d414564a7a0c03f42c8c893"
 < }
--- final poll of job f4493fdc3aa7466090f05e8900dad186:
-> GET https://172.21.0.1:18443/v1/exec/f4493fdc3aa7466090f05e8900dad186
->   Authorization: Bearer 81f01b...(redacted, len=64)
+-- final poll of job 303eae589d414564a7a0c03f42c8c893:
+> GET https://172.21.0.1:18443/v1/exec/303eae589d414564a7a0c03f42c8c893
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "f4493fdc3aa7466090f05e8900dad186",
+<   "job_id": "303eae589d414564a7a0c03f42c8c893",
 <   "kind": "exec",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:10:28.956355+00:00",
-<   "duration_ms": 69,
+<   "created_at": "2026-12-15T16:54:58.553848+00:00",
+<   "duration_ms": 68,
 <   "bytes_out": 13,
 <   "bytes_err": 0,
 <   "buffers_lost": false
 < }
-> DELETE https://172.21.0.1:18443/v1/exec/a90cf5b4342a41ecb35e71b67f90af6c
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> DELETE https://172.21.0.1:18443/v1/exec/273b55f69d7948d0a0f4994a1d7ba576
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "a90cf5b4342a41ecb35e71b67f90af6c",
+<   "job_id": "273b55f69d7948d0a0f4994a1d7ba576",
 <   "state": "cancelled"
 < }
-> GET https://172.21.0.1:18443/v1/exec/a90cf5b4342a41ecb35e71b67f90af6c/stream
->   Authorization: Bearer 81f01b...(redacted, len=64)
+> GET https://172.21.0.1:18443/v1/exec/273b55f69d7948d0a0f4994a1d7ba576/stream
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/x-ndjson)
 < {"seq":1,"byte_offset":0,"stream":"stdout","data":"alive\n"}
 < {"event":"end","reason":"timeout"}
@@ -183,29 +183,29 @@ RESULT 06c: PASS -- state='exited' exit_code=3 stderr='err-marker' terminal={'ex
 RESULT 06d: PASS -- logs=200 alive=True; exec cat /etc/hostname ok=True; cancel=200 cancelled; captured stdout='alive'
 
 # HOST EVIDENCE after TTL
-$ docker ps -a --filter label=dockerctl.job_id=2c61d362c4414adeabffc60cef06b975
+$ docker ps -a --filter label=dockerctl.job_id=0fb4a22fa77048f5b1eaa671b69f8cf0
 CONTAINER ID   NAMES     STATUS
 $ docker ps -a --filter name=dockerctl-run-
 CONTAINER ID   NAMES     STATUS
-HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-a90cf5b4 was removed
+HOST RESULT 06d: PASS -- cancelled run container dockerctl-run-273b55f6 was removed
 
 # HOST EVIDENCE: docker events (type=container, label dockerctl.owner=dockerctl) during scenario 06
 # format: <time-ns> <action> name=<name> job=<dockerctl.job_id>
-1797351007113535209 create name=dockerctl-run-2c61d362 job=2c61d362c4414adeabffc60cef06b975
-1797351007217281167 start name=dockerctl-run-2c61d362 job=2c61d362c4414adeabffc60cef06b975
-1797351007271620875 die name=dockerctl-run-2c61d362 job=2c61d362c4414adeabffc60cef06b975
-1797351007384918000 destroy name=dockerctl-run-2c61d362 job=2c61d362c4414adeabffc60cef06b975
-1797351025025637134 create name=dockerctl-run-a12efc80 job=a12efc805ac14bfab27cf3e8f1fa92ec
-1797351025120784634 start name=dockerctl-run-a12efc80 job=a12efc805ac14bfab27cf3e8f1fa92ec
-1797351025168804134 die name=dockerctl-run-a12efc80 job=a12efc805ac14bfab27cf3e8f1fa92ec
-1797351025277145217 destroy name=dockerctl-run-a12efc80 job=a12efc805ac14bfab27cf3e8f1fa92ec
-1797351025605447717 create name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351025707393092 start name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351028989843844 exec_create: cat /etc/hostname name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351028991455719 exec_start: cat /etc/hostname name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351029015778594 exec_die name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351029099761927 kill name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351029185306886 die name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
-1797351029189796469 destroy name=dockerctl-run-a90cf5b4 job=a90cf5b4342a41ecb35e71b67f90af6c
+1797353676666456886 create name=dockerctl-run-0fb4a22f job=0fb4a22fa77048f5b1eaa671b69f8cf0
+1797353676785759428 start name=dockerctl-run-0fb4a22f job=0fb4a22fa77048f5b1eaa671b69f8cf0
+1797353676830451261 die name=dockerctl-run-0fb4a22f job=0fb4a22fa77048f5b1eaa671b69f8cf0
+1797353676959509762 destroy name=dockerctl-run-0fb4a22f job=0fb4a22fa77048f5b1eaa671b69f8cf0
+1797353694583944506 create name=dockerctl-run-fa7bc611 job=fa7bc6114b7149e48ced815c971b0116
+1797353694681674131 start name=dockerctl-run-fa7bc611 job=fa7bc6114b7149e48ced815c971b0116
+1797353694727148256 die name=dockerctl-run-fa7bc611 job=fa7bc6114b7149e48ced815c971b0116
+1797353694841778756 destroy name=dockerctl-run-fa7bc611 job=fa7bc6114b7149e48ced815c971b0116
+1797353695181762381 create name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353695299623881 start name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698587880674 exec_create: cat /etc/hostname name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698589538341 exec_start: cat /etc/hostname name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698606184258 exec_die name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698694695466 kill name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698774466424 die name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
+1797353698778178924 destroy name=dockerctl-run-273b55f6 job=273b55f69d7948d0a0f4994a1d7ba576
 
 HOST RESULT 06: PASS -- container was started (events: create start die destroy )

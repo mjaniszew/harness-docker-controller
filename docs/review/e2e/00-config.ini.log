@@ -1,9 +1,9 @@
 [server]
 listen_port = 18443
 allow_loopback = false
-state_dir = /private/tmp/dctl-e2e.Phijn4/state
-cert_file = /private/tmp/dctl-e2e.Phijn4/certs/server.crt
-key_file = /private/tmp/dctl-e2e.Phijn4/certs/server.key
+state_dir = /private/tmp/dctl-e2e.32FeJB/state
+cert_file = /private/tmp/dctl-e2e.32FeJB/certs/server.crt
+key_file = /private/tmp/dctl-e2e.32FeJB/certs/server.key
 
 [networks]
 accept_from = bob-harness-network
@@ -12,7 +12,7 @@ cache_refresh_s = 2
 refresh_on_miss = true
 
 [auth]
-keys = 81f01b...(redacted)
+keys = b72777...(redacted)
 boot_fail_closed = true
 
 [limits]
@@ -20,7 +20,8 @@ exec_start_per_min = 30
 concurrent_execs = 4
 compose_ops_per_min = 10
 control_ops_per_min = 120
-follow_timeout_s = 3
+; task 06: >= 6 s so a tail=2 follow sees lines keep arriving after the window is full
+follow_timeout_s = 6
 run_default_ttl_s = 60
 run_ttl_cap_s = 120
 
@@ -29,10 +30,10 @@ target = ^dctl-e2e-(target|outsider)$
 harness = ^dctl-e2e-harness$
 
 [compose]
-pinned_project_dir = /private/tmp/dctl-e2e.Phijn4/dctl-e2e-harness
+pinned_project_dir = /private/tmp/dctl-e2e.32FeJB/dctl-e2e-harness
 compose_files = compose.yaml
 ; task 07: the harness bind-mounts its client/secrets/shared dirs from TMP
-bind_allow = /private/tmp/dctl-e2e.Phijn4
+bind_allow = /private/tmp/dctl-e2e.32FeJB
 ; task 03: /v1/self/update recreates this compose service (key, not container_name)
 agent_service = harness
 health_timeout_s = 60

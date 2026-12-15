@@ -266,3 +266,30 @@ Real Docker e2e: 39/39 results PASS (scenarios 12–16 are new).
 `last-good.jsonl` after the run: inflight → update-started(v1) → update-done → inflight false → inflight → update-started(v2) → rollback(last-good) → inflight false.
 
 Cleanup is clean: all 7 created tags are removed and no sandboxes are left.
+
+## 10. Task 06: runtime robustness (2026-12-15)
+
+RED (`--runxfail`, before implementing): 6 failed.
+- RV-13 ×2: `(0,0,0)`; no `-a`.
+- RV-14 ×2: follow stalled at `line-2`; no rate charge.
+- RV-15 ×1: handshake stall.
+- RV-16 ×1: no 413; the 1 GiB body was read.
+
+The markers were then removed and DoD tests added (including the new RV-22 file). Switching the `ps` fixtures to real NDJSON exposed the masked reconcile tests. RED commit: 24 failing.
+
+GREEN (throwaway container): 391 passed, then **394 passed** after the e2e-found fix. 0 docker calls under the logging shim; no unhandled thread exceptions.
+
+**Bug found by the real Docker e2e (and fixed with TDD):** early rejects (a non-member's 403, a 413) were answered without reading the body. Closing the socket with unread bytes made the kernel send a TCP RST, so the client lost the response (scenarios 10 and 18b regressed).
+- RED test: a live TLS server; 60 B, 100 KiB and 1 MiB+1 bodies → `ConnectionResetError`.
+- Fix: lingering close. Half-close, then drain ≤1 s / ≤8 MiB before `close()`.
+
+Real Docker e2e: **47/47 PASS**.
+
+| # | Evidence |
+|---|---|
+| 05 | `tail=2` follow over the 1 s ticker: `TE=chunked`, 8 distinct ticks `[2..9]`, dups=0, first chunk at +0.1 s, timeout marker at ~6 s; `since=3` → 3 lines |
+| 10 | outsider health/version/exec → 403 `source_network_denied` (exec POST with a body now delivered, not reset) |
+| 17 | with 4 idle raw TCP sockets from the outsider held open, harness `/health` 200 in 0.010 s |
+| 18 | `Content-Length` 2 MiB → 413 `body_too_large`; `abc` → 400; a 1 MiB+1 body actually sent → 413 delivered; daemon healthy |
+| 18b | outsider 100 KiB POST → 403 `source_network_denied` (delivered) |
+| 19 | `/v1/run` sleeper, then `docker restart dctl-e2e-daemon` → `reconcile_completed {adopted: 1, reaped: 0, skipped: 0}`; the run container is still present (adopted), then removed by the host |

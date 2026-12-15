@@ -1,26 +1,26 @@
-# scenario 12a run from container dctl-e2e-harness at 2026-12-15T16:10:37Z
+# scenario 12a run from container dctl-e2e-harness at 2026-12-15T16:55:08Z
 
 ========================================================================
 == 12 sandbox lifecycle: POST /v1/containers -> list -> stop -> DELETE; DELETE on a mapped container is gated
-== at 2026-12-15T16:10:37Z
+== at 2026-12-15T16:55:08Z
 ========================================================================
 > POST https://172.21.0.1:18443/v1/containers
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 >   body: {"image": "dctl-e2e-alpine:sleeper", "argv": ["echo", "x"], "name_suffix": "e2e"}
 < 201  (Content-Type: application/json)
 < {
 <   "container": "dockerctl-sbx-e2e",
-<   "container_id": "9e863d39e51ae13932d8955dd126370aa52dd194481bd60a466c81075df149cc",
+<   "container_id": "0561e433926977372eaeb55f0407cee0d1e2d8439018d817db7dc161ea061f3d",
 <   "network": "bob-harness-network"
 < }
 > GET https://172.21.0.1:18443/v1/containers
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "containers": [
 <     {
 <       "name": "dockerctl-sbx-e2e",
-<       "id": "9e863d39e51a",
+<       "id": "0561e4339269",
 <       "image": "dctl-e2e-alpine:sleeper",
 <       "state": "running",
 <       "owned": true,
@@ -28,7 +28,7 @@
 <     },
 <     {
 <       "name": "dctl-e2e-harness",
-<       "id": "16eb4e34c27a",
+<       "id": "a33c1223eef5",
 <       "image": "dctl-e2e-harness:v1",
 <       "state": "running",
 <       "owned": false,
@@ -36,7 +36,7 @@
 <     },
 <     {
 <       "name": "dctl-e2e-target",
-<       "id": "3f485b129fa6",
+<       "id": "04839fc17630",
 <       "image": "alpine:latest",
 <       "state": "running",
 <       "owned": false,
@@ -45,24 +45,24 @@
 <   ]
 < }
 > POST https://172.21.0.1:18443/v1/containers/dockerctl-sbx-e2e/stop
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 202  (Content-Type: application/json)
 < {
-<   "job_id": "e9bc2ce7fbcf4d1a9bfd1ea64d3ecaf3",
+<   "job_id": "60bbc31df7d746b28f563fe5c3d78473",
 <   "container": "dockerctl-sbx-e2e",
 <   "action": "stop"
 < }
--- final poll of job e9bc2ce7fbcf4d1a9bfd1ea64d3ecaf3:
-> GET https://172.21.0.1:18443/v1/exec/e9bc2ce7fbcf4d1a9bfd1ea64d3ecaf3
->   Authorization: Bearer 81f01b...(redacted, len=64)
+-- final poll of job 60bbc31df7d746b28f563fe5c3d78473:
+> GET https://172.21.0.1:18443/v1/exec/60bbc31df7d746b28f563fe5c3d78473
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
-<   "job_id": "e9bc2ce7fbcf4d1a9bfd1ea64d3ecaf3",
+<   "job_id": "60bbc31df7d746b28f563fe5c3d78473",
 <   "kind": "container-stop",
 <   "state": "exited",
 <   "exit_code": 0,
-<   "created_at": "2026-12-15T16:10:37.908710+00:00",
-<   "duration_ms": 10183,
+<   "created_at": "2026-12-15T16:55:08.835167+00:00",
+<   "duration_ms": 10193,
 <   "bytes_out": 18,
 <   "bytes_err": 0,
 <   "buffers_lost": false
@@ -75,25 +75,25 @@ $ docker ps -a --filter name=dockerctl-sbx-e2e
 NAMES               IMAGE                     STATUS                                owner
 dockerctl-sbx-e2e   dctl-e2e-alpine:sleeper   Exited (137) Less than a second ago   dockerctl
 HOST RESULT 12-stop: PASS -- dockerctl-sbx-e2e state=exited
-# scenario 12b run from container dctl-e2e-harness at 2026-12-15T16:10:48Z
+# scenario 12b run from container dctl-e2e-harness at 2026-12-15T16:55:19Z
 
 ========================================================================
 == 12b DELETE owned sandbox (direct) + GET/DELETE of the mapped target (DELETE gated, never approved)
-== at 2026-12-15T16:10:48Z
+== at 2026-12-15T16:55:19Z
 ========================================================================
 > DELETE https://172.21.0.1:18443/v1/containers/dockerctl-sbx-e2e
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "container": "dockerctl-sbx-e2e",
 <   "removed": true
 < }
 > GET https://172.21.0.1:18443/v1/containers/dctl-e2e-target
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 200  (Content-Type: application/json)
 < {
 <   "name": "dctl-e2e-target",
-<   "id": "3f485b129fa6f5ca16a381aed2594b8927dc50ba4ec63b18f3f7e60d10b30dfd",
+<   "id": "04839fc176306841d8930436c62cadc8623f562fec0dbe915e719e0edb9e6de4",
 <   "image": "alpine:latest",
 <   "state": "running",
 <   "health": null,
@@ -105,14 +105,14 @@ HOST RESULT 12-stop: PASS -- dockerctl-sbx-e2e state=exited
 <   "compose_service": null
 < }
 > DELETE https://172.21.0.1:18443/v1/containers/dctl-e2e-target
->   Authorization: Bearer 81f01b...(redacted, len=64)
+>   Authorization: Bearer b72777...(redacted, len=64)
 < 403  (Content-Type: application/json)
 < {
 <   "error": {
 <     "code": "confirm_required",
 <     "message": "removing dctl-e2e-target requires host-side approval",
 <     "fields": {
-<       "intent_id": "int-bdae888492ff3180bd47ef2c"
+<       "intent_id": "int-732ea179bccee1ae971912b6"
 <     }
 <   }
 < }

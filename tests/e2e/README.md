@@ -7,7 +7,7 @@ hooks and shells out to the real `docker` CLI over the mounted engine socket.
 
 ## Run
 
-    bash tests/e2e/run_e2e.sh          # ~90 s; optional: E2E_PORT=18443
+    bash tests/e2e/run_e2e.sh          # ~100 s; optional: E2E_PORT=18443
 
 Results go to `docs/review/e2e/`. The script clears that directory's `*.log`
 files at the start of each run.
@@ -15,7 +15,7 @@ files at the start of each run.
 | file | content |
 |---|---|
 | `00-setup.log`, `00-config.ini.log`, `00-compose.yaml.log` | environment, gateway IPs, container IPs, the rendered ini (token redacted), the harness compose file |
-| `01..16-*.log` | one log per scenario: every request (method, URL, redacted auth header, body), status, response body, `RESULT` line, plus host-side evidence where relevant |
+| `01..19-*.log` | one log per scenario: every request (method, URL, redacted auth header, body), status, response body, `RESULT` line, plus host-side evidence where relevant |
 | `90-summary.log` | all `RESULT` / `HOST RESULT` / `OBSERVATION` lines |
 | `98-daemon-stdout.log`, `98-daemon-audit.jsonl.log` | daemon NDJSON stdout and audit trail (identities are sha256 digests) |
 | `99-cleanup.log` | `docker ps -a` / `network ls` / `images` / `volume ls` filtered for e2e names after cleanup, plus a check that the temp dir is gone |
@@ -67,8 +67,8 @@ confirmation token, which is a one-time token.
 - **Target** `dctl-e2e-target`: an alpine container on `bob-harness-network`
   that prints `tick N` every second.
 - **Outsider** `dctl-e2e-outsider`: a container on `dctl-e2e-other`. It matches
-  the `[containers]` regex but is not on an operable network. Scenario 10 runs
-  from it.
+  the `[containers]` regex but is not on an operable network. Scenarios 10, 17
+  (idle holder) and 18b run from it.
 
 ## Scenarios
 
@@ -78,7 +78,7 @@ confirmation token, which is a one-time token.
 | 02 | a bad 64-hex token, no token, and a malformed token | 401 `unauthorized` |
 | 03 | the real `client/dockerctl` CLI (`health`, `jobs`) and `DockerCtlClient` | rc 0 / `ok=True` |
 | 04 | exec `uname -a` and `echo hi` in the target, then poll status and read the stream | `exited`, exit 0, output present |
-| 05 | `/v1/logs` with tail, then follow (`follow_timeout_s=3`) | 200, tick lines |
+| 05 | `/v1/logs` with `tail=5`; `since=3` (non-follow); then a streamed follow with `tail=2` (`follow_timeout_s=6`) that is read line by line with arrival times | 200 with tick lines; `since=3` returns 1-4 lines; the follow is `Transfer-Encoding: chunked`, delivers more than 2 distinct, ordered tick lines with no duplicates (lines keep coming after the 2-line window is full, spread over at least 2 s), and ends with `{"event":"end","reason":"timeout"}` (task 06) |
 | 06 | `/v1/run` of `dctl-e2e-alpine:1 echo run-marker-e2e`, `ttl_s=12`. `docker events` on the host records the container lifecycle | the container is started and its output is captured |
 | 07 | `/v1/compose restart`, which restarts the harness itself; the host compares `StartedAt` before and after | `StartedAt` changes and the job exits 0 |
 | 08 | `/v1/compose down` returns 403 `confirm_required`. With the **agent** token: `{intent_id}` before approval, then `{approve}`, then `{intent_id}` again | 403, 403 `approval_not_allowed`, 403 (no self-approval; task 01) |
@@ -93,10 +93,15 @@ confirmation token, which is a one-time token.
 | 14 | `POST /v1/self/restart` from the harness. The host waits for the harness to come back, then the driver runs again inside it and polls `/health` and the job | 202 `restarting:true`, harness `StartedAt` changes, 200, job exits 0 |
 | 15 | `POST /v1/self/update {image: dctl-e2e-harness:v2}`, then host approval with `confirm_helper.py approve`, then the token, then the update. The host waits for the `inflight:false` line in `last-good.jsonl` | 403 `confirm_required`, 201, 202. The harness runs `:v2` (same image id) and is healthy, `last-good.jsonl` has `update-done`, and the job exits 0 with `update-done` in its stream |
 | 16 | rollback drill: the same flow with `dctl-e2e-harness:bad` | the new container goes unhealthy, then rollback. `last-good.jsonl` gets a `rollback` event, the harness runs `:last-good` (image id == `:v2`) and is healthy, and the job exits 1 with `rollback` in its stream |
+| 17 | idle-socket stall: the outsider opens 4 raw TCP sockets to the daemon and never sends a TLS ClientHello (`docker exec -d ... scenarios.py 17hold`). While they are open, the harness calls `GET /health` and `GET /v1/version` with a 2 s timeout. Then the host stops the holder | 200 within 2 s; the holder reports the sockets were still open when stopped, so the check really ran during the stall (task 06: per-connection handshake in a worker) |
+| 18 | body bounds. From the harness, raw HTTP over TLS: `POST /v1/exec` with `Content-Length: 2097152` and only the headers sent; `Content-Length: abc`; a 1 MiB + 1 byte body that is actually sent. Then `/health`. From the outsider (18b): `POST /v1/exec` with a 100 KiB body. The host counts `body_too_large` and the outsider's `source_network_denied` lines in `audit.jsonl` | 413 `body_too_large`; 400 `invalid_argument`; 413, or a reset while the body is being sent (counted in the audit); 200. 18b: 403 `source_network_denied` (task 06) |
+| 19 | boot reconcile across a daemon restart: the harness `POST /v1/run`s `dctl-e2e-alpine:sleeper` (`ttl_s=60`), the host runs `docker restart dctl-e2e-daemon`, and the harness polls `/health` again. The host reads the last `reconcile_completed` stdout event and `docker ps -a --filter name=dockerctl-run-`, then removes the run container with `docker rm -f` (runs have no DELETE route) | a second `daemon_started`; 200; `reconcile_completed` with `adopted>=1`; the run container still exists, so it was adopted rather than reaped (task 06) |
 
 dockerctl behaviour that departs from the expected result is recorded as a
 `BUG-CONFIRMED` result. The test does not "fix" it. The run order is 01-10,
-11a/11b, 12-16, then 08c. Scenario 08c runs last
+11a/11b, 17, 18, 12-16, 19, then 08c. Scenario 19 restarts the daemon after
+the harness-recreating scenarios 14-16. Tokens, intents and the audit log
+live on the host bind mount, so they survive the restart. Scenario 08c runs last
 because it really does take down the harness's compose project. That project
 is only the e2e harness: its project name is `dctl-e2e-harness`, not
 `bob-the-agent`.
@@ -111,6 +116,8 @@ An `EXIT` trap runs on success, on failure, and on Ctrl-C. It:
   `dockerctl-sbx-e2e` sandbox and the `dctl-e2e-badsrc` helper, plus any
   container still attached to the two test networks (`/v1/run` leftovers)
 - removes both networks
+- removes the scenario-19 run container (by its recorded name), in case the
+  run stopped before step 19 removed it
 - removes the `dctl-e2e-alpine:{1,exit3,sleeper}` tags, the
   `dctl-e2e-harness:{v1,v2,bad,last-good}` tags, and any image this run pulled
 - deletes the temp dir
@@ -126,6 +133,8 @@ It then writes `99-cleanup.log` as proof.
   prefixes) and `[images] allow = dctl-e2e-alpine, dctl-e2e-harness, python`.
   `[containers]` also maps `harness = ^dctl-e2e-harness$`, and `[compose]`
   sets `agent_service = harness` and `health_timeout_s = 60`. Its limits are lower than
-  production (`follow_timeout_s=3`, `compose_ops_per_min=10`).
+  production (`follow_timeout_s=6`, `compose_ops_per_min=10`). The
+  daemon container is started without `--rm`, so `docker restart` in
+  scenario 19 re-runs the same command.
 - No `allow_loopback` fallback was needed. The host-networked daemon bound the
   bridge gateway IP on Docker Desktop.
