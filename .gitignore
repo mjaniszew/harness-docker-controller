@@ -223,5 +223,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Project
-./docs/tasks
-./docs/plans
+docs/tasks
+docs/plans
+docs/review
